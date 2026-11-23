@@ -43,6 +43,20 @@ def load_fidelity():
     return s.get("fidelity"), s.get("fidelity_meta")
 
 
+def save_fidelity_raw(data: bytes, meta: dict) -> None:
+    """Raw Fidelity CSV bytes — kept app-wide so a tool can re-parse with its OWN
+    account map (e.g. Recovery Portfolio wants Rollover IRA, which the default
+    reconcile map drops). Independent of the parsed ``fidelity`` store above."""
+    s = hunt_store()
+    s["fid_raw"], s["fid_raw_meta"] = data, meta
+
+
+def load_fidelity_raw():
+    """(raw_bytes, meta) or (None, None)."""
+    s = hunt_store()
+    return s.get("fid_raw"), s.get("fid_raw_meta")
+
+
 def save_stage1(df, meta) -> None:
     """The FinViz tab's narrowed result (+ its meta) — kept so it survives navigation,
     so you narrow once then tweak result filters without re-running the Yahoo step."""

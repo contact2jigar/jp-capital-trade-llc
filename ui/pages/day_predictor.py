@@ -15,6 +15,7 @@ import pandas as pd
 import streamlit as st
 
 from services import rh
+from ui.pages.stock_scope import ticker_signals, signals_html
 import ui.pages.command_center as cc
 from ui.pages import cockpit as ck            # shared palettes + base card CSS
 from ui.pages import cockpit_board as cb       # reuse the THIS YEAR table renderer
@@ -254,7 +255,9 @@ def _impact(c: dict, r: dict, df: pd.DataFrame, cfg: dict) -> None:
         # (shares in profit / above cost), red when underwater.
         scol = (pos if a["price"] >= bk[0] else neg) if bk else mut
         bcol = (pos if a["price"] >= bk[1] else neg) if bk else mut
+        sig_html = signals_html(c, ticker_signals(sym.split()[0]))   # SPY from "SPY · Roth", else the ticker
         rws += (f"<tr{rcls}><td class='dp-l'>{sym}</td>"
+                f"<td style='text-align:left'>{sig_html}</td>"
                 f"<td>${a['prev']:,.2f}</td><td>${a['price']:,.2f}{pm}</td>"
                 f"<td><div class='dp-mv'><span class='dp-trk'><i style='width:{w:.0f}%;background:{mcol}'></i></span>"
                 f"<b style='color:{mcol}'>{mv:+.1f}%</b></div></td>"
@@ -268,6 +271,7 @@ def _impact(c: dict, r: dict, df: pd.DataFrame, cfg: dict) -> None:
            f"text-transform:uppercase;padding:9px 13px;background:{raised};border-bottom:1px solid {bsoft};"
            f"position:sticky;top:0;z-index:2}}"
            f".dp-tbl th:first-child,.dp-tbl td:first-child{{text-align:left}}"
+           f".dp-tbl th:nth-child(2),.dp-tbl td:nth-child(2){{text-align:left}}"
            f".dp-tbl td{{text-align:right;padding:9px 13px;border-bottom:1px solid {bsoft};color:{text}}}"
            f".dp-tbl td.dp-l{{font-weight:700}}"
            f".dp-tbl td.dp-t{{text-align:left;color:{mut};font-size:13px}}"
@@ -278,7 +282,7 @@ def _impact(c: dict, r: dict, df: pd.DataFrame, cfg: dict) -> None:
            f".dp-pm{{font-size:9px;color:{amber};font-weight:700;border:1px solid {amber};"
            f"border-radius:4px;padding:0 3px;margin-left:3px}}</style>")
     head = "".join(f"<th>{h}</th>" for h in
-                   ["Ticker", "Yesterday", "Early", "Move", "Type", "Strike", "Break-Even", "Impact $"])
+                   ["Ticker", "RSI·BB·MACD·HM", "Yesterday", "Early", "Move", "Type", "Strike", "Break-Even", "Impact $"])
     st.markdown(css + f"<div class='dp-wrap'><table class='dp-tbl'><thead><tr>{head}</tr></thead>"
                 f"<tbody>{rws}</tbody></table></div>", unsafe_allow_html=True)
 

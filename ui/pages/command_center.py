@@ -636,10 +636,15 @@ def _attach_cc_basis(view, full_df):
 
 def _tl_html(vv, cols, c, light, max_h: int | None = 600) -> str:
     p = _tl_palette(c, light)
-    head = "".join(
-        f"<th style='position:sticky;top:0;z-index:2;background:{p['hbg']};color:{p['htxt']};"
-        f"border:1px solid {p['bd']};padding:7px 9px;text-align:{'right' if col in _RIGHT else 'left'};"
-        f"font-weight:700;white-space:nowrap;'>{'' if col == 'Logo' else col}</th>" for col in cols)
+    _LW = 50          # frozen Logo column width (px); Stock freezes right after it
+    def _hth(col):
+        left = "left:0;" if col == "Logo" else (f"left:{_LW}px;" if col == "Stock" else "")
+        wid = f"min-width:{_LW}px;width:{_LW}px;" if col == "Logo" else ""
+        z = 5 if col in ("Logo", "Stock") else 2       # frozen corner headers sit above everything
+        return (f"<th style='position:sticky;top:0;{left}{wid}z-index:{z};background:{p['hbg']};color:{p['htxt']};"
+                f"border:1px solid {p['bd']};padding:7px 9px;text-align:{'right' if col in _RIGHT else 'left'};"
+                f"font-weight:700;white-space:nowrap;'>{'' if col == 'Logo' else col}</th>")
+    head = "".join(_hth(col) for col in cols)
     body = ""
     for _, row in vv.iterrows():
         cash = str(row.get("Stock", "")).strip().upper() in ("CASH", "VAULT")
@@ -649,9 +654,13 @@ def _tl_html(vv, cols, c, light, max_h: int | None = 600) -> str:
             v = "" if v is None else str(v)
             align = "right" if col in _RIGHT else "left"
             base = f"border:1px solid {p['bd']};padding:5px 9px;white-space:nowrap;text-align:{align};color:{p['txt']};"
+            if col == "Stock":      # frozen: stays visible when scrolled right (cash bg, if any, overrides below)
+                base = f"position:sticky;left:{_LW}px;z-index:3;background:{p['row']};" + base
             if col == "Logo":
                 cell = _logo_cell(str(row.get("Stock", "")), v)
-                tds += f"<td style='border:1px solid {p['bd']};padding:4px 12px;text-align:center;'>{cell}</td>"
+                lbg = p["cash"][0] if cash else p["row"]
+                tds += (f"<td style='position:sticky;left:0;z-index:3;background:{lbg};min-width:{_LW}px;width:{_LW}px;"
+                        f"border:1px solid {p['bd']};padding:4px 12px;text-align:center;'>{cell}</td>")
                 continue
             disp = _f2(v) if col in _F2SET else (_f0(v) if col == "Qty" else v)
             if disp in ("", "None", "nan"):

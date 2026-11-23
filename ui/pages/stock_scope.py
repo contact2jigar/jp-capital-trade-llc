@@ -97,7 +97,7 @@ def _indicators(df: pd.DataFrame) -> pd.DataFrame:
     # HM+20 — RSI(9) / EMA3(RSI9) / WMA21(RSI9) → gold (BUY) / red (SELL)
     closes = c.tolist()
     r9 = _wilder(closes, 9); e3 = _ema_af(r9, 3); w21 = _wma(r9, 21)
-    df["hm_rsi9"] = r9; df["hm_wma21"] = w21
+    df["hm_rsi9"] = r9; df["hm_ema3"] = e3; df["hm_wma21"] = w21
     n = len(closes)
     rg = [False] * n; rr = [False] * n
     for i in range(1, n):
@@ -121,6 +121,60 @@ def _indicators(df: pd.DataFrame) -> pd.DataFrame:
 def _bb_label(pctb) -> str:
     if pctb is None or pd.isna(pctb): return "—"
     return "Lower" if pctb <= 0.20 else ("Upper" if pctb >= 0.80 else "Mid")
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def ticker_signals(ticker: str) -> dict | None:
+    """Compact technical snapshot for one table cell — RSI(14) · BB position · MACD · HM signal.
+    Reuses the Scope indicators + the HM state machine; cached 15 min (shared across pages)."""
+    df = _bars(ticker)
+    if df is None or df.empty:
+        return None
+    d = _indicators(df)
+    last = d.iloc[-1]
+    rsi = None if pd.isna(last["rsi"]) else float(last["rsi"])
+    bb = _bb_label(last["pctb"])
+    cl = d["close"]
+    macd = cl.ewm(span=12, adjust=False).mean() - cl.ewm(span=26, adjust=False).mean()
+    macd_sig = macd.ewm(span=9, adjust=False).mean()
+    macd_up = bool(macd.iloc[-1] >= macd_sig.iloc[-1])
+    state, strong, days = "NONE", False, 0
+    flips = d.index[(d["buy"]) | (d["sell"])]
+    if len(flips):
+        lf = flips[-1]
+        state = "GOLD" if bool(d.loc[lf, "buy"]) else "RED"
+        days = len(d) - 1 - int(d.index.get_loc(lf))
+        w = d.loc[lf, "hm_wma21"]
+        strong = bool(state == "GOLD" and pd.notna(w) and w < 45)
+    return {"rsi": rsi, "bb": bb, "hm": state, "strong": strong, "days": days, "macd_up": macd_up}
+
+
+def signals_html(c: dict, sig: dict | None) -> str:
+    """One compact inline cell: RSI · BB · MACD · HM — colored. Pass a `ticker_signals` dict."""
+    mut = c["muted"]
+    if not sig:
+        return f"<span style='color:{mut};'>—</span>"
+    pos, neg, ink = c["pos"], c["neg"], c["text"]
+    gold = c.get("gold", "#f5c518")
+    r = sig.get("rsi")
+    rcol = pos if (r is not None and r <= 35) else neg if (r is not None and r >= 65) else ink
+    rtxt = f"<span style='color:{rcol};font-weight:800;'>{r:.0f}</span>" if r is not None else "—"
+    bb = sig.get("bb", "—")
+    bcol = pos if bb == "Lower" else neg if bb == "Upper" else mut
+    up = sig.get("macd_up")
+    mtxt = f"<span style='color:{pos if up else neg};font-weight:800;'>{'▲' if up else '▼'}</span>"
+    hm = sig.get("hm", "NONE")
+    if hm == "GOLD":
+        hcol, hlbl = gold, ("★" if sig.get("strong") else "") + "GOLD"
+    elif hm == "RED":
+        hcol, hlbl = neg, "RED"
+    else:
+        hcol, hlbl = mut, "—"
+    dtxt = f" {sig.get('days', 0)}d" if hm in ("GOLD", "RED") else ""
+    hmtxt = f"<span style='color:{hcol};font-weight:800;'>{hlbl}{dtxt}</span>"
+    sep = f"<span style='color:{mut};'> · </span>"
+    return (f"<span style='white-space:nowrap;font-size:11.5px;'>"
+            f"{rtxt}{sep}<span style='color:{bcol};font-weight:700;'>{bb}</span>{sep}{mtxt}{sep}{hmtxt}</span>")
 
 
 def _hm_trades(d: pd.DataFrame, mode: str = "strategy", horizon: int = 20,
@@ -181,7 +235,7 @@ def _mk_strat(idx, closes, rsi, pctb, e_pos, s_pos) -> dict:
 
 
 # ── HM+20 chart ──────────────────────────────────────────────────────────────
-def _chart(c: dict, d: pd.DataFrame, n: int) -> None:
+def _chart(c: dict, d: pd.DataFrame, n: int, macd=None, macd_sig=None, macd_hist=None) -> None:
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
 
@@ -189,8 +243,13 @@ def _chart(c: dict, d: pd.DataFrame, n: int) -> None:
     txt, mut, blue, gold = c["text"], c["muted"], c["blue"], c["gold"]
     grid = c["border_soft"]
 
-    fig = make_subplots(rows=3, cols=1, shared_xaxes=True,
-                        row_heights=[0.60, 0.22, 0.18], vertical_spacing=0.025)
+    has_macd = macd is not None
+    if has_macd:
+        fig = make_subplots(rows=4, cols=1, shared_xaxes=True,
+                            row_heights=[0.52, 0.18, 0.15, 0.15], vertical_spacing=0.02)
+    else:
+        fig = make_subplots(rows=3, cols=1, shared_xaxes=True,
+                            row_heights=[0.60, 0.22, 0.18], vertical_spacing=0.025)
 
     # Bollinger band (shaded) under the candles
     fig.add_trace(go.Scatter(x=d.index, y=d["bb_up"], line=dict(color=blue, width=0.7, dash="dot"),
@@ -231,11 +290,22 @@ def _chart(c: dict, d: pd.DataFrame, n: int) -> None:
     fig.add_hline(y=70, line=dict(color=neg, width=0.6, dash="dot"), row=3, col=1)
     fig.add_hline(y=30, line=dict(color=blue, width=0.6, dash="dot"), row=3, col=1)
 
+    # MACD(12,26,9) panel — histogram + macd vs signal line
+    if has_macd:
+        hc = [pos if (v is not None and v >= 0) else neg for v in list(macd_hist)]
+        fig.add_trace(go.Bar(x=d.index, y=macd_hist, marker_color=hc, marker_line_width=0,
+                             opacity=0.45, showlegend=False, hoverinfo="skip"), row=4, col=1)
+        fig.add_trace(go.Scatter(x=d.index, y=macd, line=dict(color=blue, width=1.1),
+                             hoverinfo="skip", showlegend=False), row=4, col=1)
+        fig.add_trace(go.Scatter(x=d.index, y=macd_sig, line=dict(color=gold, width=1.0),
+                             hoverinfo="skip", showlegend=False), row=4, col=1)
+        fig.add_hline(y=0, line=dict(color=mut, width=0.6), row=4, col=1)
+
     # initial window = the chosen range; pan/scroll reveals the rest (5y loaded)
     vis = d.tail(n)
     x0 = vis.index[0]; x1 = d.index[-1]
     pad = (vis["high"].max() - vis["low"].min()) * 0.06
-    fig.update_layout(height=520, margin=dict(l=0, r=0, t=6, b=0), showlegend=False,
+    fig.update_layout(height=600 if has_macd else 520, margin=dict(l=0, r=0, t=6, b=0), showlegend=False,
                       dragmode="pan", hovermode="x unified",
                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
                       font=dict(color=mut, size=11),
@@ -246,6 +316,27 @@ def _chart(c: dict, d: pd.DataFrame, n: int) -> None:
     fig.update_yaxes(range=[0, 100], tickvals=[30, 50, 70], showgrid=False, row=3, col=1)
     st.plotly_chart(fig, use_container_width=True,
                     config={"scrollZoom": True, "displayModeBar": False})
+
+
+def ticker_detail(c: dict, ticker: str) -> None:
+    """Rich ticker detail — the archived TradingView lightweight-charts renderer: candles + Bollinger
+    + GOLD/RED (BUY/SELL) markers, RSI(9)/EMA(3)/WMA(21) pane, 52W range bar, MA50/100/200 + MACD
+    readout. Copied from the old app (strategies/hm_indicator/chart.py) — TradingView engine, no redesign."""
+    df = _bars(ticker)
+    if df is None or df.empty:
+        st.warning(f"No chart data for {ticker}.")
+        return
+    try:
+        from services import hm_tv_chart
+        payload = hm_tv_chart.build_chart_payload(ticker, df, interval="1d")
+        try:
+            html = hm_tv_chart.render_chart_html(payload, height_price=340, height_rsi=170)
+        except TypeError:
+            html = hm_tv_chart.render_chart_html(payload)
+        import streamlit.components.v1 as components
+        components.html(html, height=640, scrolling=True)
+    except Exception:
+        st.warning(f"Chart unavailable for {ticker}.")
 
 
 # ── drill-down render helpers ─────────────────────────────────────────────────

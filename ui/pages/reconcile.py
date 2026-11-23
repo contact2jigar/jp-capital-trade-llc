@@ -26,7 +26,7 @@ def _tradelog():
 
 
 _STATE_LABEL = {"MATCHED": "MATCHED", "MISMATCH": "MISMATCH",
-                "FID_ONLY": "FID ONLY", "TRACKED_ONLY": "TRACKED ONLY"}
+                "FID_ONLY": "FID ONLY", "TRACKED_ONLY": "TRACKED ONLY", "HEDGE": "🛡️ HEDGE"}
 
 
 def _chip(c, label, n, active, key):
@@ -53,6 +53,7 @@ def _table(c, rows):
             "MISMATCH": ("rgba(227,166,58,.18)", c["amber"]),
             "FID_ONLY": ("rgba(242,85,90,.14)", c["neg"]),
             "TRACKED_ONLY": ("rgba(125,139,154,.18)", c["muted"]),
+            "HEDGE": ("rgba(59,130,246,.16)", c.get("blue", "#3b82f6")),
         }[st_key]
         badge = (f"<span style='background:{badge_bg};color:{badge_fg};font-weight:800;"
                  f"padding:2px 7px;border-radius:6px;font-size:10.5px;'>{_STATE_LABEL[st_key]}</span>")
@@ -97,8 +98,15 @@ def _table(c, rows):
 def render(c: dict) -> None:
     df = _tradelog()
 
-    up = st.file_uploader("Upload / re-sync Fidelity CSV", type=["csv"], key="fid_up",
-                          help="Fidelity → Positions → Download. Kept app-wide for this session.")
+    ucol, rcol = st.columns([5, 1], vertical_alignment="bottom")
+    with ucol:
+        up = st.file_uploader("Upload / re-sync Fidelity CSV", type=["csv"], key="fid_up",
+                              help="Fidelity → Positions → Download. Kept app-wide for this session.")
+    with rcol:
+        if st.button("↻ Refresh", use_container_width=True,
+                     help="Re-pull tracked positions from the sheet and re-match (keeps the loaded CSV)"):
+            _tradelog.clear()
+            st.rerun()
     if up is not None:
         fid = rc.parse_fidelity(up.getvalue())
         meta = {"name": up.name, "time": datetime.now().strftime("%Y-%m-%d %I:%M %p")}
@@ -130,7 +138,8 @@ def render(c: dict) -> None:
     chips = [("All", s["total"], "All"), ("✓ Matched", s["matched"], "MATCHED"),
              ("⚠️ Mismatched", s["mismatch"], "MISMATCH"),
              ("📥 Fidelity Only", s["fid_only"], "FID_ONLY"),
-             ("📋 Tracked Only", s["tracked_only"], "TRACKED_ONLY")]
+             ("📋 Tracked Only", s["tracked_only"], "TRACKED_ONLY"),
+             ("🛡️ Hedges", s.get("hedge", 0), "HEDGE")]
     # Default to the problems if there are any, else show everything (a clean book
     # shouldn't land on an empty "Mismatched 0" and look like nothing happened).
     if "recon_filter" not in st.session_state:
@@ -145,19 +154,21 @@ def render(c: dict) -> None:
                 cur = key
 
     rows = r["rows"]
-    if cur == "MISMATCH":                      # umbrella — every non-clean row
-        rows = [x for x in rows if x["state"] != "MATCHED"]
+    if cur == "MISMATCH":                      # umbrella — real problems only (hedges & matches excluded)
+        rows = [x for x in rows if x["state"] not in ("MATCHED", "HEDGE")]
     elif cur != "All":
         rows = [x for x in rows if x["state"] == cur]
-    # Mismatched-looking first, then by ticker.
-    order = {"MISMATCH": 0, "FID_ONLY": 1, "TRACKED_ONLY": 2, "MATCHED": 3}
+    # Problems first, then hedges, then matched; ties by ticker.
+    order = {"MISMATCH": 0, "FID_ONLY": 1, "TRACKED_ONLY": 2, "HEDGE": 3, "MATCHED": 4}
     rows = sorted(rows, key=lambda x: (order.get(x["state"], 9), x["ticker"]))
 
     if not rows:
         st.success("Nothing to show for this filter — the book is clean here. ✅")
         return
     st.markdown(_table(c, rows), unsafe_allow_html=True)
-    st.caption("Matched by account · ticker · type · expiry · strike. Mismatched = every non-clean "
-               "row (qty off · Fidelity only · tracked only). Tracked $ = collateral (strike×100×qty), "
-               "Fidelity $ = current option value. (LEAP counts as CALL, "
-               "as Fidelity reports it). Δ Qty = Fidelity − Tracked. **Never places an order.**")
+    st.caption("Matched by account · ticker · type · expiry · strike. Mismatched = real gaps only "
+               "(qty off · Fidelity-only **written** option · tracked only). 🛡️ Hedges = Fidelity-only "
+               "**long/bought** options (JP protective puts & upside calls) — expected, not a discrepancy, "
+               "so they're excluded from the mismatch count. Tracked $ = collateral (strike×100×qty), "
+               "Fidelity $ = current option value. (LEAP counts as CALL, as Fidelity reports it). "
+               "Δ Qty = Fidelity − Tracked. **Never places an order.**")

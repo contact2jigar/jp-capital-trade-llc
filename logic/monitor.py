@@ -162,7 +162,7 @@ def _account_money(od: pd.DataFrame, acct: str, ath: float, alloc: float) -> dic
     ccbrk = (cc + itm) / wcap if wcap else 0.0                 # Speedometer (50% cap)
     return dict(cap=cap, ath=ath, ath0=ath0, vault=vault, wcap=wcap, vtgt=vtgt, cih=cih, dep=dep,
                 cc=cc, csp=csp, leap=leap, itm=itm, rtd=rtd, ccbrk=ccbrk,
-                brkgap=(0.55 - ccbrk) * wcap, cspitm=(itm / wcap if wcap else 0.0),
+                brkgap=(0.30 - ccbrk) * wcap, cspitm=(itm / wcap if wcap else 0.0),
                 leappct=(leap / wcap if wcap else 0.0), leapgap=0.02 * wcap - leap)
 
 
@@ -241,7 +241,7 @@ def apply_sheet_board(r: dict, cells: dict) -> dict:
             d["ccbrk"] = (d.get("cc", 0) + itm) / wcap
             d["cspitm"] = itm / wcap
             d["leappct"] = d.get("leap", 0) / wcap
-        d["brkgap"] = (0.55 - d.get("ccbrk", 0)) * wcap
+        d["brkgap"] = (0.30 - d.get("ccbrk", 0)) * wcap
         d["leapgap"] = 0.02 * wcap - d.get("leap", 0)
         r[acct] = d
 

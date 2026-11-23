@@ -72,7 +72,8 @@ def _pct(part, whole) -> float:
 
 # ── semicircle CC-breaker gauge: 40% cap = full deflection (the freeze redline) ─
 def _gauge(v: float, P: dict, uid: str = "") -> str:
-    cx, cy, r, S = 90, 86, 70, 55.0     # 0–55 scale; 55 = FREEZE line (no new-capital CSPs ≥55%)
+    cx, cy, r, S = 90, 86, 70, 100.0    # 0–100 scale; 30 = FREEZE line (pull CC-locked capital back under 30%)
+    FRZ = 30.0
 
     def pol(deg):
         a = math.radians(deg)
@@ -82,32 +83,36 @@ def _gauge(v: float, P: dict, uid: str = "") -> str:
         x1, y1 = pol(180 - v1 / S * 180)
         x2, y2 = pol(180 - v2 / S * 180)
         return (f'<path d="M{x1:.1f} {y1:.1f} A{r} {r} 0 0 1 {x2:.1f} {y2:.1f}" '
-                f'fill="none" stroke="{col}" stroke-width="12" stroke-linecap="round"/>')
+                f'fill="none" stroke="{col}" stroke-width="12" stroke-linecap="butt"/>')
 
-    # Zones on the 0–55 scale: green 0–25 · yellow 25–35 · orange 35–45 · red 45–55 (FREEZE at 55).
-    gz, yz, oz, rz = "#43c463", "#f2c436", "#f08a24", "#f2555a"
+    # Three zones: green 0–25 = healthy · orange 25–30 = caution · red 30–100 = FREEZE (over-committed).
+    gz  = P.get("green", "#43c463")
+    org = P.get("orange", "#e07a3a")
+    rd  = P.get("red", P.get("neg", "#e0564f"))
+
+    def zcol(val):                                   # zone color for the current reading
+        return gz if val < 25 else (org if val < 30 else rd)
 
     def lbl(val, col=None):                          # boundary number just outside the arc
         a = math.radians(180 - val / S * 180)
         lx, ly = cx + (r + 9) * math.cos(a), cy - (r + 9) * math.sin(a)
         return (f'<text x="{lx:.1f}" y="{ly:.1f}" font-size="9.5" fill="{col or P['ink']}" '
                 f'font-weight="800" text-anchor="middle" dominant-baseline="middle">{val}</text>')
-    # 0 (start) · 25 · 55 (the FREEZE line, red).
-    ticks = lbl(0) + lbl(25) + lbl(55, rz)
+    # 0 (start) · 30 (the FREEZE line, red) · 100.
+    ticks = lbl(0) + lbl(int(FRZ), rd) + lbl(100)
+    # freeze marker: a short radial tick straddling the arc at 30 (neutral divider).
+    fa = math.radians(180 - FRZ / S * 180)
+    fx1, fy1 = cx + (r - 9) * math.cos(fa), cy - (r - 9) * math.sin(fa)
+    fx2, fy2 = cx + (r + 5) * math.cos(fa), cy - (r + 5) * math.sin(fa)
+    frzline = f'<line x1="{fx1:.1f}" y1="{fy1:.1f}" x2="{fx2:.1f}" y2="{fy2:.1f}" stroke="{P['ink']}" stroke-width="2.5"/>'
     by = cy - 8                                     # raised, shorter needle so it clears the % below
-    over = v > S                                     # breached the 55% freeze line
-    ndl = rz if over else P['ink']                   # needle goes red when over the cap
+    ndl = zcol(v)                                    # needle colored by its zone (green/orange/red)
     ang = math.radians(180 - min(v, S) / S * 180)    # needle stops short; arrowhead reaches the band
     nx, ny = cx + 46 * math.cos(ang), by - 46 * math.sin(ang)
     mid = f"ccbrktip{uid}"
-    # When breached, a red ">>" sits just past the 55 end — the needle is pinned, so this shows
-    # it has run OFF the scale.
-    ox, oy = pol(-9)
-    overmark = (f'<text x="{ox + 2:.1f}" y="{oy - 10:.1f}" font-size="12" fill="{rz}" '
-                f'font-weight="900" text-anchor="middle">»</text>') if over else ""
-    return f"""<svg viewBox="0 0 180 94" width="100%" style="max-width:172px" aria-label="CC breaker {v:.1f}% of 55% freeze">
+    return f"""<svg viewBox="0 0 180 94" width="100%" style="max-width:172px" aria-label="CC breaker {v:.1f}% vs 30% freeze">
       <defs><marker id="{mid}" markerUnits="userSpaceOnUse" markerWidth="15" markerHeight="15" refX="3" refY="7.5" orient="auto"><path d="M0,0 L15,7.5 L0,15 Z" fill="{ndl}"/></marker></defs>
-      {arc(0, 24, gz)}{arc(25, 34, yz)}{arc(35, 44, oz)}{arc(45, 55, rz)}{ticks}{overmark}
+      {arc(0, 24.5, gz)}{arc(25.5, 29.5, org)}{arc(30.5, 100, rd)}{frzline}{ticks}
       <line x1="{cx}" y1="{by}" x2="{nx:.1f}" y2="{ny:.1f}" stroke="{ndl}" stroke-width="2.5" stroke-linecap="round" marker-end="url(#{mid})"/>
       <circle cx="{cx}" cy="{by}" r="4" fill="{ndl}"/>
       <circle cx="{cx}" cy="{by}" r="7" fill="none" stroke="{P['line']}" stroke-width="1.5"/>

@@ -67,10 +67,13 @@ def _ensure_login() -> bool:
       • a short all-digit string     → a one-time code (manual run)
     """
     global _LOGGED_IN
-    if _LOGGED_IN:
-        return True
+    # Re-apply the current sheet token on every call FIRST, before the latch, so a
+    # token refresh in RHSecret is picked up live (within the 30s rh_token cache)
+    # instead of pinning a stale/expired Bearer header for the life of the process.
     if _seed_from_sheet():                               # token from RHSecret tab
         _LOGGED_IN = True
+        return True
+    if _LOGGED_IN:
         return True
     if not _creds_configured():
         return False

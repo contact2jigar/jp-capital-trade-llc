@@ -94,6 +94,23 @@ def apply_theme(name: str) -> dict:
         color:{c['text']} !important; fill:{c['text']} !important; }}
       .stDownloadButton button:hover, [data-testid="stDownloadButton"] button:hover {{
         border-color:{c['accent']} !important; color:{c['accent']} !important; }}
+      /* plain st.button + popover trigger (Streamlit 1.55 renders these as stBaseButton-secondary,
+         which the kind="secondary" rule above no longer matches → they were stuck dark on Grey) */
+      .stButton button[data-testid="stBaseButton-secondary"],
+      [data-testid="stPopover"] button, [data-testid="stPopover"] button[data-testid="stBaseButton-secondary"] {{
+        background:{c['panel']} !important; color:{c['text']} !important;
+        border:1px solid {c['border']} !important; font-weight:600 !important; }}
+      .stButton button[data-testid="stBaseButton-secondary"] p,
+      .stButton button[data-testid="stBaseButton-secondary"] span,
+      .stButton button[data-testid="stBaseButton-secondary"] svg,
+      [data-testid="stPopover"] button p, [data-testid="stPopover"] button span,
+      [data-testid="stPopover"] button svg {{ color:{c['text']} !important; fill:{c['text']} !important; }}
+      .stButton button[data-testid="stBaseButton-secondary"]:hover,
+      [data-testid="stPopover"] button:hover {{
+        border-color:{c['accent']} !important; color:{c['accent']} !important; }}
+      /* popover surface (its interior was dark on Grey) */
+      [data-testid="stPopoverBody"], div[data-baseweb="popover"] [data-testid="stPopoverBody"] {{
+        background:{c['panel']} !important; border:1px solid {c['border']} !important; }}
       /* input fields — distinct bg + clear border so fields read as fields (not scattered) */
       div[data-baseweb="select"] > div, div[data-baseweb="input"],
       .stNumberInput [data-baseweb="input"], .stTextInput [data-baseweb="input"] {{

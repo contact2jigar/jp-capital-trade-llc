@@ -123,6 +123,13 @@ def scoreboard() -> pd.DataFrame:
     return read_grid(_sheet.gid("scoreboard"))
 
 
+def recoveryportfolio() -> pd.DataFrame:
+    """The RecoveryPortfolio tab as a raw grid — pasted from the web Fidelity-CSV
+    tool. row0 = headers (Account·Stock·Shares·AvgCost·NowPx·NowVal·AtAvgVal),
+    then one row per holding + CASH/OPTIONS rows per account."""
+    return read_grid(_sheet.gid("recoveryportfolio"))
+
+
 @cached(TTL["gsheet"])
 def _read_grid_by_name_cached(sheet_name: str) -> pd.DataFrame:
     import csv
@@ -270,6 +277,11 @@ def monitor_board_cells() -> dict:
 def tradelog() -> pd.DataFrame:
     """The TradeLog tab — every wheel/LEAP row (the sheet's source of truth)."""
     return read_published_csv(_sheet.WORKBOOK_ID, _sheet.gid("tradelog"))
+
+
+def tradelog_jp() -> pd.DataFrame:
+    """The TradeLogJPStrategy tab — JP Dual Hedge legs (CSP + JP Put/Call Hedge)."""
+    return read_published_csv(_sheet.WORKBOOK_ID, _sheet.gid("tradelogjp"))
 
 
 @cached(TTL["price"])        # short TTL so a token refresh in the sheet is picked up quickly

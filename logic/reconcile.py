@@ -150,6 +150,7 @@ def _row(t, f, state) -> dict:
             "tracked_val": tracked_val, "fid_val": fid_val,
             "matched": bool(t and f),
             "qty_ok": bool(t and f and t["qty"] == f["qty"]),
+            "short": (f.get("short") if f else None),   # Fidelity side: short=written, False=long/bought hedge
             "state": state}
 
 
@@ -192,13 +193,19 @@ def reconcile(tracked: list, fidelity: list) -> dict:
         rows.append(_row(p, fp, state))
     for k, fp in fid_agg.items():
         if k not in tr_agg:
-            rows.append(_row(None, fp, "FID_ONLY"))
+            # A Fidelity-only LONG option is a bought JP hedge (protective put / upside call), not a
+            # book discrepancy — surface it separately so it doesn't inflate the mismatch count.
+            # A short Fidelity-only option is a written contract missing from the tracker → real gap.
+            is_hedge = not fp.get("short", False)
+            rows.append(_row(None, fp, "HEDGE" if is_hedge else "FID_ONLY"))
 
     def count(s):
         return sum(1 for r in rows if r["state"] == s)
     matched = count("MATCHED")
-    summary = {"total": len(rows), "matched": matched,
-               "mismatch": len(rows) - matched,           # umbrella: every non-clean row
+    hedge = count("HEDGE")
+    summary = {"total": len(rows), "matched": matched, "hedge": hedge,
+               # umbrella = the real problems only (hedges & matches are expected, excluded)
+               "mismatch": count("MISMATCH") + count("FID_ONLY") + count("TRACKED_ONLY"),
                "qty_diff": count("MISMATCH"),
                "fid_only": count("FID_ONLY"), "tracked_only": count("TRACKED_ONLY"),
                "fid_positions": len(fidelity)}

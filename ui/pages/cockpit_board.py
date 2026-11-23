@@ -106,14 +106,14 @@ def _wheel_table(r: dict, P: dict) -> str:
 def _matrix_table(r: dict, P: dict) -> str:
     """Focus matrix — the gate/risk table: gaps · breaker · itm · leap, per account."""
     rows = [("IRA", r["ira"]), ("LLC", r["llc"]), ("Total", r["total"])]
-    cols = ["CSP Gap", "Speedometer", "Freeze Gap", "%CSP ITM", "LEAP %", "LEAP Gap"]
+    cols = ["CSP Gap", "CC Breaker", "Freeze Gap", "%CSP ITM", "LEAP %", "LEAP Gap"]
     head = "<tr><th>Account</th>" + "".join(f"<th>{col}</th>" for col in cols) + "</tr>"
     body = ""
     for name, a in rows:
         rtd, ccb = a.get("rtd", 0), (a.get("ccbrk") or 0) * 100
         brkgap, itm = a.get("brkgap", 0), (a.get("cspitm") or 0) * 100
         lp, lg = (a.get("leappct") or 0) * 100, a.get("leapgap", 0)
-        bc = P["green"] if ccb < 25 else P["amber"] if ccb < 30 else P["orange"] if ccb < 35 else P["red"]
+        bc = P["green"] if ccb < 25 else (P["orange"] if ccb < 30 else P["red"])
         lgc = P["green"] if lg >= 0 else P["red"]
         tot = "ck-mtot" if name == "Total" else ""
         body += (f"<tr class='{tot}'><td class='ck-btl'>{name}</td>"
@@ -433,23 +433,66 @@ def _breaker_detail(df, P: dict) -> str:
             f"<table style='border-collapse:collapse;width:100%'>{head}{body}</table></div></details>")
 
 
-def _breaker_card(r: dict, P: dict, df=None) -> str:
+def _itm_cc_cut(df) -> tuple[dict, float]:
+    """Per-account Cash Reserve of the ITM covered calls (current price > strike → will be
+    CALLED AWAY). This is exactly what leaves the breaker numerator once they're exercised:
+    the shares sell at the strike and that capital returns to cash. {IRA, LLC}, total."""
+    cut = {"IRA": 0.0, "LLC": 0.0}
+    if df is None or getattr(df, "empty", True):
+        return cut, 0.0
+    od = engine._openrows(df)
+    need = ["Account", "Opt Typ", "Strike Price", "Current Price", "Cash Reserve"]
+    if od.empty or any(cn not in od.columns for cn in need):
+        return cut, 0.0
+    for _, x in od.iterrows():
+        if str(x["Opt Typ"]).upper() != "CALL":
+            continue
+        k, curp = engine._money(x["Strike Price"]), engine._money(x["Current Price"])
+        if curp > 0 and curp > k:                          # ITM covered call → called away at strike
+            acct = str(x["Account"]).upper()
+            if acct in cut:
+                cut[acct] += engine._money(x["Cash Reserve"])
+    return cut, cut["IRA"] + cut["LLC"]
+
+
+def _breaker_card(r: dict, P: dict, df=None, if_called: bool = False) -> str:
     """CC Breaker — all three gauges (IRA · LLC · Total), the exact Cockpit semicircle, with an
-    expandable breakdown of the CCs + ITM CSPs that fill it."""
-    def one(name, a):
-        brk = (a.get("ccbrk") or 0) * 100
-        # speedometer on the 0–55% scale — 55 = FREEZE (no new-capital CSPs ≥55%).
-        # zones: <25 green · 25-35 amber · 35-45 orange · 45-55 red.
-        zc = (P["green"] if brk < 25 else P["amber"] if brk < 35
-              else P["orange"] if brk < 45 else P["red"])
-        gap = a.get("brkgap", 0)                            # $ headroom to the 55% freeze line (neg = over)
+    expandable breakdown of the CCs + ITM CSPs that fill it. The Now / If-called toggle recomputes
+    the breaker as if every ITM covered call were exercised (its capital frees → the needle drops)."""
+    from urllib.parse import urlencode
+    cut, cut_tot = _itm_cc_cut(df)
+    cutmap = {"IRA": cut.get("IRA", 0.0), "LLC": cut.get("LLC", 0.0), "Total": cut_tot}
+
+    def one(name, a, wcap):
+        c_cut = cutmap.get(name, 0.0) if if_called else 0.0
+        brk = max(0.0, (a.get("ccbrk") or 0) * 100 - (c_cut / wcap * 100 if wcap else 0.0))
+        gap = a.get("brkgap", 0) + c_cut                   # removing ITM-CC reserve adds that much headroom
+        # CC Breaker on the 0–100% scale — 30 = FREEZE (pull CC-locked capital back under 30%).
+        # zones (no red): <30 green = healthy · ≥30 amber = freeze zone (over-committed).
+        zc = (P["green"] if brk < 25 else (P["orange"] if brk < 30 else P["red"]))
         gv = f"<div class='ck-gv' style='color:{zc}'>{brk:.1f}%</div>"
+        sub = (f"<div style='font-size:9.5px;font-weight:700;color:{P['green']};margin-top:1px'>"
+               f"−{_m(c_cut)} called</div>" if (if_called and c_cut > 0) else "")
         return (f"<div class='ck-bg'><div class='ck-bglabel'>{name}</div>"
                 f"{ck._gauge(brk, P, 'b' + name)}{gv}"
-                f"<div class='ck-gz' style='color:{zc}'>{_m(gap)} <span>gap</span></div></div>")
-    accts = [("IRA", r["ira"]), ("LLC", r["llc"]), ("Total", r["total"])]
-    return (f"<div class='ck-card ck-brkcard'>{_btag('🏎️ SPEEDOMETER', '0–55% · FREEZE 55', P)}"
-            f"<div class='ck-bgrow'>{''.join(one(n, a) for n, a in accts)}</div>"
+                f"<div class='ck-gz' style='color:{zc}'>{_m(gap)} <span>gap</span></div>{sub}</div>")
+    _wi, _wl = (r["ira"].get("wcap") or 0), (r["llc"].get("wcap") or 0)   # total has no wcap key → sum
+    accts = [("IRA", r["ira"], _wi), ("LLC", r["llc"], _wl), ("Total", r["total"], _wi + _wl)]
+
+    def _pill(label, val, active):
+        params = {k: v for k, v in st.query_params.items() if k != "spd"}
+        params["spd"] = val
+        bg = f"{P['steel']}33" if active else "transparent"
+        bd = f"{P['steel']}88" if active else f"{P['mut']}44"
+        col = P["ink"] if active else P["mut"]
+        return (f"<a href='?{urlencode(params)}' target='_self' style='text-decoration:none;"
+                f"font-size:10px;font-weight:800;padding:3px 11px;border-radius:999px;"
+                f"background:{bg};border:1px solid {bd};color:{col};white-space:nowrap'>{label}</a>")
+    toggle = (f"<div style='display:flex;justify-content:flex-end;gap:6px;margin:-4px 0 8px'>"
+              f"{_pill('Now', 'now', not if_called)}{_pill('If ITM called', 'called', if_called)}</div>")
+    sub = f"0–100% · FREEZE 30{' · after ITM calls exercise' if if_called else ''}"
+    return (f"<div class='ck-card ck-brkcard'>{_btag('⚙️ CC Breaker', sub, P)}{toggle}"
+            f"<div class='ck-bgrow'>{''.join(one(n, a, w) for n, a, w in accts)}</div>"
             f"{_breaker_detail(df, P)}</div>")
 
 
@@ -524,8 +567,24 @@ def _ytd_card(r: dict, ext: dict, P: dict, perf: dict | None = None) -> str:
     Start (Jan anchor) is set in the Z/AA config. `r`/`perf` are unused now (kept for the
     caller's signature)."""
     ext = ext or {}
-    tag = _btag("📅 THIS YEAR", "live from the MonitorBoard sheet · Wheel + Retirement", P)
-    blk = {d["label"]: d for d in (ext.get("this_year") or []) if d.get("label")}
+    tag = _btag("📅 THIS YEAR", "mirrors the sheet's computed block · IRA / LLC / Wheel + Retirement", P)
+    # Pure mirror of the sheet's COMPUTED S9:W15 block — Start / Now / Gain exactly as the sheet
+    # has them (Jigar Nov 5: "it is not a simple match?"). NO override: do NOT swap Now for live
+    # TradeLog capital and do NOT add the LEAP park to Start/Now — that drift is what made the
+    # Grand Total Start read $1,928,087 instead of the sheet's $1,912,087. `r`/`perf` unused.
+    # dict(d) copies each row so the strip below never mutates the @st.cache_data ext payload
+    blk = {d["label"]: dict(d) for d in (ext.get("this_year") or []) if d.get("label")}
+    # Jigar Nov 9: THIS YEAR = simple addition of the 4 accounts. The sheet folds the parked LEAP/TOD
+    # ($23K) into the LLC start AND now, so the Grand Total reads $1,935,087; strip it from both sides
+    # of LLC/Wheel/Grand (gain is park-neutral, unchanged) to show the true 4-account base $1,912,087.
+    _park = ext.get("park_llc") or 0.0
+    for _lbl in ("LLC", "Wheel Total", "Grand Total"):
+        _d = blk.get(_lbl)
+        if _d:
+            if _d.get("start") is not None:
+                _d["start"] = _d["start"] - _park
+            if _d.get("now") is not None:
+                _d["now"] = _d["now"] - _park
     group_defs = [("Wheel", ["IRA", "LLC"], "Wheel Total"),
                   ("Retirement", ["Rollover", "Roth"], "Retirement Total")]
     mono = 'font-family:"IBM Plex Mono",ui-monospace,monospace;'   # DOUBLE quotes inside style=''
@@ -810,14 +869,14 @@ def _summary_grid(r: dict, P: dict) -> str:
 def _matrix_grid(r: dict, P: dict) -> str:
     """Focus matrix — IRA/LLC/Total as rows, gates as columns, with green/red cell fills."""
     rows = [("IRA", r["ira"]), ("LLC", r["llc"]), ("Total", r["total"])]
-    cols = ["Account", "CSP Gap", "Speedometer", "Freeze Gap", "%CSP ITM", "LEAP %", "LEAP Gap"]
+    cols = ["Account", "CSP Gap", "CC Breaker", "Freeze Gap", "%CSP ITM", "LEAP %", "LEAP Gap"]
     cells = "".join(f"<div class='ck-fh{' ck-fhl' if i == 0 else ''}'>{c}</div>"
                     for i, c in enumerate(cols))
     for name, a in rows:
         rtd, ccb = a.get("rtd", 0), (a.get("ccbrk") or 0) * 100
         brkgap, itm = a.get("brkgap", 0), (a.get("cspitm") or 0) * 100
         lp, lg = (a.get("leappct") or 0) * 100, a.get("leapgap", 0)
-        bc = P["green"] if ccb < 25 else P["amber"] if ccb < 30 else P["orange"] if ccb < 35 else P["red"]
+        bc = P["green"] if ccb < 25 else (P["orange"] if ccb < 30 else P["red"])
         cells += f"<div class='ck-fa'>{name}</div>"
         cells += f"<div class='ck-fg'>{_m(rtd)}</div>"
         cells += f"<div class='ck-fg' style='color:{bc}'>{ccb:.1f}%</div>"
@@ -1041,6 +1100,18 @@ def _cc_delta_map(stock: str, max_dte: int) -> dict:
     return out
 
 
+def _chart_link(stock: str, P: dict, color: str | None = None, weight: int = 800) -> str:
+    """Ticker as a click target → opens its chart popup (handled in render() via ?chart=…).
+    Preserves the current query params (nav, theme) so the page stays put."""
+    from urllib.parse import urlencode
+    params = {k: v for k, v in st.query_params.items() if k != "chart"}
+    params["chart"] = stock
+    col = color or P["ink"]
+    return (f"<a href='?{urlencode(params)}' target='_self' "
+            f"style='color:{col};font-weight:{weight};text-decoration:none;"
+            f"border-bottom:1px dotted {P['mut']};'>{stock}</a>")
+
+
 def _called_away_risk_card(df, c: dict) -> str:
     """⚠️ Called-away risk — open covered CALLs whose strike is BELOW the share break-even, so if the
     stock reaches the strike the shares get called at a LOSS. Ranked by how close the price is to the
@@ -1126,7 +1197,7 @@ def _called_away_risk_card(df, c: dict) -> str:
             risk_cell = f"{dot} <span style='color:{lcol};font-weight:800;font-size:11px'>{lab}</span>"
         body += (f"<tr style='border-top:1px solid {P['line']};{rowbg}'>"
                  f"<td style='padding:6px 8px;white-space:nowrap'>{risk_cell}</td>"
-                 f"<td style='padding:6px 8px;font-weight:800;color:{P['ink']}'>{z['stock']}</td>"
+                 f"<td style='padding:6px 8px;'>{_chart_link(z['stock'], P)}</td>"
                  f"<td style='padding:6px 8px;color:{acc_c};font-weight:700'>{z['acct']}</td>"
                  f"<td style='{mono}text-align:right;padding:6px 8px;color:{P['mut']}'>${z['orig']:,.2f}</td>"
                  f"<td style='{mono}text-align:right;padding:6px 8px;font-weight:700;color:{P['green'] if z['k'] >= z['orig'] else P['red']}'>${z['k']:,.2f}</td>"
@@ -1152,6 +1223,67 @@ def _called_away_risk_card(df, c: dict) -> str:
              f"{head}{body}</table></div>{legend}")
     tag = _btag('⚠️ COVERED CALLS', sub, P)
     return (f"<div class='ck-card ck-fcard' style='border-left:3px solid {accent}'>"
+            f"{_collapsible(tag, table, hint)}</div>")
+
+
+def _price_moves_card(df, c: dict) -> str:
+    """📈 Price moves — today's move on EVERY open ticker (puts + calls), from live RH quotes:
+    yesterday's close → now, % move and the per-share $ change. Picks up the pre/after-hours
+    price when the market is closed. Sorted A→Z. Collapsed by default. Mirrors the iPhone card."""
+    if df is None or getattr(df, "empty", True):
+        return ""
+    P = ck.LIGHT if ck._is_light(c.get("bg", "")) else ck.DARK
+    od = engine._openrows(df)
+    if od is None or getattr(od, "empty", True) or "Stock" not in od.columns:
+        return ""
+    syms = sorted({str(s).strip().upper() for s in od["Stock"]
+                   if str(s).strip() and str(s).strip().upper() not in ("CASH", "VAULT")})
+    if not syms:
+        return ""
+    from services import rh
+    quotes = rh.extended_quotes(tuple(syms)) or {}
+    rows = sorted(((s, quotes[s]) for s in syms if s in quotes), key=lambda z: z[0])
+    if not rows:
+        return ""
+
+    from ui.pages.stock_scope import ticker_signals, signals_html
+    # adapt the cockpit palette (P: mut/green/red/ink/gold) → the keys signals_html expects
+    _sp = {"muted": P["mut"], "pos": P["green"], "neg": P["red"], "text": P["ink"], "gold": P["gold"]}
+
+    mono = 'font-family:"IBM Plex Mono",ui-monospace,monospace;'
+    hd = f"font-size:9px;text-transform:uppercase;letter-spacing:.04em;color:{P['mut']};font-weight:700;padding:4px 8px;"
+    head = (f"<tr><th style='{hd}text-align:left'>Stock</th>"
+            f"<th style='{hd}text-align:left'>RSI·BB·MACD·HM</th>"
+            f"<th style='{hd}text-align:right'>Yday</th><th style='{hd}text-align:right'>Now</th>"
+            f"<th style='{hd}text-align:right'>Chg %</th><th style='{hd}text-align:right'>$ Chg</th></tr>")
+    body = ""
+    up = 0
+    ext_any = False
+    for i, (s, q) in enumerate(rows):
+        price = q.get("price") or 0.0
+        prev = q.get("prev") or 0.0
+        dps = price - prev                                   # per-share $ change
+        pct = (q.get("move") or 0.0) * 100
+        if dps >= 0:
+            up += 1
+        ext_any = ext_any or bool(q.get("ext"))
+        col = P["green"] if dps >= 0 else P["red"]
+        rowbg = f"background:{P['steel']}20;" if i % 2 else ""     # zebra stripe → trace a row across
+        body += (f"<tr style='border-top:1px solid {P['line']};{rowbg}'>"
+                 f"<td style='padding:6px 8px;'>{_chart_link(s, P)}</td>"
+                 f"<td style='padding:6px 8px;'>{signals_html(_sp, ticker_signals(s))}</td>"
+                 f"<td style='{mono}text-align:right;padding:6px 8px;color:{P['mut']}'>{prev:,.2f}</td>"
+                 f"<td style='{mono}text-align:right;padding:6px 8px;font-weight:700;color:{P['ink']}'>{price:,.2f}</td>"
+                 f"<td style='{mono}text-align:right;padding:6px 8px;font-weight:800;color:{col}'>{pct:+.1f}%</td>"
+                 f"<td style='{mono}text-align:right;padding:6px 8px;font-weight:800;color:{col}'>{dps:+.2f}</td></tr>")
+    down = len(rows) - up
+    sub = (f"{len(rows)} tickers · {up} up / {down} down"
+           + (" · ext hrs" if ext_any else ""))
+    hint = f"{up}▲ {down}▼"
+    table = (f"<div style='overflow:auto;margin-top:6px'><table style='border-collapse:collapse;width:100%'>"
+             f"{head}{body}</table></div>")
+    tag = _btag('📈 PRICE MOVES', sub, P)
+    return (f"<div class='ck-card ck-fcard' style='border-left:3px solid {P['blue']}'>"
             f"{_collapsible(tag, table, hint)}</div>")
 
 
@@ -1313,6 +1445,102 @@ def _expiry_summary_card(df, name: str, c: dict) -> str:
     tbl = f"<div class='ck-exw'><div class='ck-ext'>{head}{body}{total}</div></div>"
     hint = f"{len(groups)} expiries · {_m(tpl)} P/L"
     return f"<div class='ck-card ck-fcard'>{_collapsible(tag, tbl, hint)}</div>"
+
+
+def _cc_deploy_card(df, c: dict) -> str:
+    """💤 CC DEPLOYMENT — how much covered-call capital is WORKING vs IDLE.
+    IDLE = Jigar's 3-dates-equal convention (Exp Date == Open Date == Close Date =
+    a lapsed CC whose shares are waiting to be re-written). COVERED = every other open
+    short-call row. Pure TradeLog math (sums Cash Reserve, no option fetches → fast).
+    Shows IRA / LLC / Combined, a deployed-vs-idle bar, the per-stock idle list, and the
+    1/3-ladder weekly target. Ties to the sheet's own CC capital lines."""
+    if df is None or getattr(df, "empty", True):
+        return ""
+    P = ck.LIGHT if ck._is_light(c.get("bg", "")) else ck.DARK
+    tag = _btag("💤 CC DEPLOYMENT", "working vs idle capital · 3 dates equal = waiting to write", P)
+    od = engine._openrows(df)
+    need = ["Account", "Opt Typ", "Exp Date", "Open Date", "Close Date", "Cash Reserve", "Stock"]
+    if od is None or od.empty or any(cn not in od.columns for cn in need):
+        return f"<div class='ck-card ck-fcard'>{tag}<div class='ck-sub' style='margin-top:6px'>No data.</div></div>"
+
+    def sd(x):
+        return str(x).strip()
+    accs = {"IRA": dict(cov=0.0, idle=0.0, items={}), "LLC": dict(cov=0.0, idle=0.0, items={})}
+    for _, row in od.iterrows():
+        acc = sd(row["Account"]).upper()
+        if acc not in accs or sd(row["Opt Typ"]).upper() != "CALL":
+            continue                                             # covered calls only (all short)
+        res = engine._money(row["Cash Reserve"])
+        e, o, cl = sd(row["Exp Date"]), sd(row["Open Date"]), sd(row["Close Date"])
+        if e and e == o == cl:                                   # lapsed stub → idle (waiting to write)
+            accs[acc]["idle"] += res
+            stk = sd(row["Stock"]).upper()
+            accs[acc]["items"][stk] = accs[acc]["items"].get(stk, 0.0) + res
+        else:
+            accs[acc]["cov"] += res
+    cov = sum(a["cov"] for a in accs.values())
+    idle = sum(a["idle"] for a in accs.values())
+    tot = cov + idle
+    if tot <= 0:
+        return f"<div class='ck-card ck-fcard'>{tag}<div class='ck-sub' style='margin-top:6px'>No open CCs.</div></div>"
+    covpct = cov / tot * 100
+    idlepct = 100 - covpct
+
+    # Hero: big idle $ + deployed % + a working/idle split bar
+    hero = (f"<div style='display:flex;gap:14px;flex-wrap:wrap;align-items:baseline;margin-top:4px'>"
+            f"<div><span style='font-size:25px;font-weight:800;color:{P['amber']};"
+            f"font-variant-numeric:tabular-nums'>{_m(idle)}</span>"
+            f"<span style='font-size:12px;color:{P['mut']};margin-left:6px'>idle · free to write</span></div>"
+            f"<div style='flex:1'></div>"
+            f"<div style='text-align:right'><span style='font-size:16px;font-weight:800;color:{P['green']}'>{covpct:.0f}%</span>"
+            f"<span style='font-size:11px;color:{P['mut']}'> of {_m(tot)} deployed</span></div></div>")
+    bar = (f"<div style='display:flex;height:13px;border-radius:7px;overflow:hidden;"
+           f"border:1px solid {P['line']};margin:8px 0 2px'>"
+           f"<div style='width:{covpct:.1f}%;background:{P['green']}'></div>"
+           f"<div style='width:{idlepct:.1f}%;background:{P['amber']}'></div></div>"
+           f"<div style='display:flex;justify-content:space-between;font-size:10.5px;color:{P['mut']}'>"
+           f"<span>■ working {covpct:.0f}%</span><span>idle {idlepct:.0f}% ■</span></div>")
+
+    # Per-account table (IRA / LLC / Combined)
+    def arow(name, a_cov, a_idle, strong=False):
+        t = a_cov + a_idle
+        p = (a_cov / t * 100) if t else 0.0
+        bg = f"background:{P['hi']};" if strong else ""
+        fw = "800" if strong else "600"
+        return (f"<div style='display:grid;grid-template-columns:1.05fr 1fr 1fr 1fr 0.62fr;gap:4px;"
+                f"padding:6px 8px;{bg}border-top:1px solid {P['line']};font-size:12.5px;"
+                f"font-variant-numeric:tabular-nums'>"
+                f"<div style='font-weight:{fw};color:{P['ink']}'>{name}</div>"
+                f"<div style='text-align:right;color:{P['green']}'>{_m(a_cov)}</div>"
+                f"<div style='text-align:right;color:{P['amber']}'>{_m(a_idle)}</div>"
+                f"<div style='text-align:right;color:{P['ink']}'>{_m(t)}</div>"
+                f"<div style='text-align:right;color:{P['mut']}'>{p:.0f}%</div></div>")
+    thead = (f"<div style='display:grid;grid-template-columns:1.05fr 1fr 1fr 1fr 0.62fr;gap:4px;"
+             f"padding:4px 8px;font-size:10px;letter-spacing:.04em;text-transform:uppercase;"
+             f"color:{P['mut']};font-weight:700'>"
+             f"<div>Account</div><div style='text-align:right'>Working</div>"
+             f"<div style='text-align:right'>Idle</div><div style='text-align:right'>Total</div>"
+             f"<div style='text-align:right'>%</div></div>")
+    table = (thead + arow("IRA", accs["IRA"]["cov"], accs["IRA"]["idle"])
+             + arow("LLC", accs["LLC"]["cov"], accs["LLC"]["idle"])
+             + arow("Combined", cov, idle, strong=True))
+
+    # Per-stock idle list (what's waiting), biggest first, per account
+    def idle_line(name):
+        items = sorted(accs[name]["items"].items(), key=lambda x: -x[1])
+        if not items:
+            return ""
+        chips = " · ".join(f"<b style='color:{P['ink']}'>{s}</b> {_m(v)}" for s, v in items)
+        return (f"<div style='font-size:11.5px;color:{P['mut']};margin-top:5px'>"
+                f"<span style='color:{P['amber']};font-weight:700'>{name} idle</span> &nbsp;{chips}</div>")
+    idle_detail = idle_line("IRA") + idle_line("LLC")
+
+    ladder = (f"<div style='font-size:12px;color:{P['mut']};margin-top:9px;"
+              f"border-top:1px dashed {P['line']};padding-top:8px'>"
+              f"⅓ ladder ≈ <b style='color:{P['ink']}'>{_m(idle / 3)}</b>/week to redeploy all idle over 3 weeks</div>")
+
+    body = hero + bar + f"<div style='margin-top:10px'>{table}</div>" + idle_detail + ladder
+    return f"<div class='ck-card ck-fcard'>{tag}{body}</div>"
 
 
 _MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -1752,6 +1980,44 @@ def _leap_alert(df, P: dict) -> str:
             f"font-weight:800;margin-bottom:6px'>🚀 LEAP in profit · {msg}</div>{chips}</div>")
 
 
+def _market_snapshot_html(P: dict) -> str:
+    """One-line market snapshot above the regime cards — SPY · QQQ day-change + the Fear & Greed
+    index — mirroring the iPhone Market Regimes header (which the web was missing). SPY/QQQ
+    up=green down=red; F&G follows this card's convention (fear=green=opportunity, greed=red)."""
+    q = yahoo.index_quotes() or {}
+    fg = yahoo.fear_greed()
+    parts = []
+    for lbl in ("SPY", "QQQ"):
+        d = q.get(lbl)
+        if not d:
+            continue
+        chg = d.get("chg") or 0
+        col = P["green"] if chg >= 0 else P["red"]
+        fut = "<span class='ms-fut'>fut</span>" if d.get("fut") else ""
+        parts.append(f"<span class='ms-item'><span class='ms-l'>{lbl}{fut}</span>"
+                     f"<span class='ms-v' style='color:{col}'>{chg * 100:+.2f}%</span></span>")
+    if fg:
+        s = fg["score"]
+        fgc = P["green"] if s < 45 else P["gold"] if s < 56 else P["red"]
+        parts.append(f"<span class='ms-item'><span class='ms-l'>F&amp;G</span>"
+                     f"<span class='ms-v' style='color:{fgc}'>{s}</span>"
+                     f"<span class='ms-r' style='color:{fgc}'>{fg['rating']}</span></span>")
+    if not parts:
+        return ""
+    row = "<span class='ms-div'></span>".join(parts)
+    css = f"""<style>
+.ms-bar{{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:0 0 12px;padding:9px 15px;
+background:{P['plo']};border:1px solid {P['line']};border-radius:12px}}
+.ms-item{{display:flex;align-items:baseline;gap:7px}}
+.ms-l{{font-size:12px;font-weight:800;color:{P['ink']}}}
+.ms-v{{font-size:15px;font-weight:800;font-variant-numeric:tabular-nums}}
+.ms-r{{font-size:11px;font-weight:700}}
+.ms-fut{{font-size:8px;color:{P['mut']};margin-left:2px;vertical-align:super}}
+.ms-div{{width:1px;height:20px;background:{P['line']};align-self:center}}
+</style>"""
+    return f"{css}<div class='ms-bar'>{row}</div>"
+
+
 def _vol_board_html(c: dict, P: dict) -> str:
     """VIX · VXN · SMH-RV30 volatility regime cards from the VIXBoard tab (VIX drives the
     cash target; VXN training-only). Each card: value + day change, regime badge, its own 6-band scale
@@ -1765,6 +2031,7 @@ def _vol_board_html(c: dict, P: dict) -> str:
     text, mut, gold = c["text"], c["muted"], c["gold"]
     pos, neg, panel, border = c["pos"], c["neg"], c["panel"], c["border"]
     amber = c.get("amber", "#d97706")
+    raised = c.get("raised", c.get("border_soft", border))
     cards = ""
     for ix in idxs:
         driver = ix["key"] == "VIX"
@@ -1802,11 +2069,12 @@ def _vol_board_html(c: dict, P: dict) -> str:
                   f"<div class='vb-vrow'><span class='vb-val'>{valtxt}</span>"
                   f"<span class='vb-chg' style='color:{chgcol}'>{chg * 100:+.1f}%</span>"
                   f"{cashspan}</div>"
-                  f"<div class='vb-strip'>{segs}<div class='vb-needle' style='left:{left:.1f}%'></div></div></div>")
+                  f"<div class='vb-strip'>{segs}<div class='vb-needle' style='left:{left:.1f}%'></div></div>"
+                  f"{_regime_pop(ix, c)}</div>")
     css = f"""<style>
 .vb-row{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:14px}}
 @media(max-width:900px){{.vb-row{{grid-template-columns:1fr}}}}
-.vb-card{{background:{panel};border:1px solid {border};border-radius:14px;padding:14px}}
+.vb-card{{position:relative;background:{panel};border:1px solid {border};border-radius:14px;padding:14px}}
 .vb-head{{display:flex;align-items:center;justify-content:space-between;gap:8px}}
 .vb-key{{font-size:15px;font-weight:800;color:{text}}}
 .vb-badge{{font-size:10px;font-weight:800;padding:2px 8px;border-radius:6px;text-transform:uppercase;letter-spacing:.3px;white-space:nowrap}}
@@ -1821,11 +2089,175 @@ def _vol_board_html(c: dict, P: dict) -> str:
 .vb-sr{{font-size:8.5px;font-weight:800;line-height:1.1}}
 .vb-sd{{font-size:8px;font-weight:600;opacity:.85}}
 .vb-needle{{position:absolute;top:-4px;width:2px;height:calc(100% + 8px);background:{text};transform:translateX(-50%)}}
+.vb-pop{{margin-top:9px}}
+.vb-pop>summary{{list-style:none;cursor:pointer;font-size:11px;font-weight:800;color:{gold};display:inline-flex;align-items:center;gap:4px;user-select:none}}
+.vb-pop>summary::-webkit-details-marker{{display:none}}
+.vb-pop>summary::after{{content:'▾';font-size:9px;opacity:.7}}
+.vb-pop[open]>summary::after{{content:'▴'}}
+.vb-pop>summary:hover{{text-decoration:underline}}
+.vb-popbody{{position:absolute;left:12px;right:12px;top:calc(100% - 6px);z-index:60;background:{panel};border:1px solid {border};border-radius:10px;padding:10px;box-shadow:0 12px 32px rgba(0,0,0,.20)}}
+.vp-tbl{{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}}
+.vp-tbl th{{color:{mut};font-size:9px;font-weight:700;letter-spacing:.3px;text-transform:uppercase;padding:5px 8px;background:{raised};border-bottom:1px solid {border}}}
+.vp-tbl th.l,.vp-tbl td:first-child{{text-align:left}}
+.vp-tbl th.r,.vp-tbl td.r{{text-align:right}}
+.vp-tbl td{{padding:6px 8px;border-bottom:1px solid {border};color:{text}}}
+.vp-tbl tr.on td{{font-weight:800}}
+.vp-dot{{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:middle}}
+.vp-note{{font-size:10px;color:{mut};margin-top:7px;line-height:1.5}}
 </style>"""
     return f"{css}<div class='vb-row'>{cards}</div>"
 
 
+def _regime_pop(ix: dict, c: dict) -> str:
+    """Space-saving in-card popup: a tiny '💵 cash targets' link that floats the full
+    Regime · Range · Cash Min · Cash Max table (current band lit) OVER the content on click.
+    Pure HTML <details> — themed, no Streamlit widget, collapsed by default (zero footprint
+    until opened). Mirrors the iPhone RegimeDetailSheet. Needs st.html (not st.markdown)."""
+    text, mut = c["text"], c["muted"]
+    cur = ix.get("cur", -1)
+    th = "".join(f"<th class='{a}'>{h}</th>"
+                 for h, a in [("Regime", "l"), ("Range", "r"), ("Cash Min", "r"), ("Cash Max", "r")])
+    rows = ""
+    for i, b in enumerate(ix["bands"]):
+        on = " class='on'" if i == cur else ""
+        lo, hi = b["lo"], b["hi"]
+        rng = (f"&lt;{hi:.0f}" if lo == 0 else f"{lo:.0f}+" if hi == lo + 10 else f"{lo:.0f}–{hi:.0f}")
+        bg = f" style='background:{b['color']}22'" if i == cur else ""
+        rows += (f"<tr{on}{bg}><td><span class='vp-dot' style='background:{b['color']}'></span>"
+                 f"{b['regime']}</td><td class='r'>{rng}</td><td class='r'>{b['cmin'] * 100:.0f}%</td>"
+                 f"<td class='r'>{b['cmax'] * 100:.0f}%</td></tr>")
+    note = ("Cash to HOLD by regime. Higher vol (more fear) → hold less, deploy into the fear. "
+            "Driver (VIX) sets the portfolio cash target.")
+    return (f"<details class='vb-pop'><summary>💵 cash targets</summary><div class='vb-popbody'>"
+            f"<table class='vp-tbl'><thead><tr>{th}</tr></thead><tbody>{rows}</tbody></table>"
+            f"<div class='vp-note'>{note}</div></div></details>")
+
+
+def _portfolio_mix_card(df, r, P: dict) -> str:
+    """⚖️ Portfolio Mix (40·40·20) — Mega/Growth/Spec share of WHEEL capital per scope
+    (Total · IRA · LLC) vs the 40·40·20 gate. Target-centred bars: the centre line IS the
+    target; the bar grows LEFT when under (room to add) and RIGHT when over. Colour = deploy
+    headroom — green=room/ok · amber=at the line · red=over target or cap. Mirrors the iPhone card.
+    Buckets from Invest Type: Core→Mega · Growth→Growth · Speculative/Scanner/Others→Spec."""
+    tag = _btag("⚖️ PORTFOLIO MIX",
+                "Mega · Growth · Spec vs 40·40·20 of wheel capital — next CSP gate", P)
+    if df is None or getattr(df, "empty", True):
+        return ""
+    od = engine._openrows(df)
+    if (od is None or getattr(od, "empty", True)
+            or "Invest Type" not in od.columns or "Cash Reserve" not in od.columns):
+        return ""
+    d = od.copy()
+    d["_stk"] = d["Stock"].astype(str).str.upper()
+    d = d[~d["_stk"].isin(["", "NAN", "CASH", "VAULT"])]
+    if d.empty:
+        return ""
+    d["_cash"] = d["Cash Reserve"].map(engine._money)
+    d["_acct"] = d["Account"].astype(str).str.upper()
+    d["_rank"] = d["Invest Type"].map(_itype_rank)
+
+    def buckets(acct):                                      # acct None → IRA + LLC
+        dd = d[d["_acct"].isin(["IRA", "LLC"])] if acct is None else d[d["_acct"] == acct]
+        mega = float(dd[dd["_rank"] == 1]["_cash"].sum())
+        growth = float(dd[dd["_rank"] == 2]["_cash"].sum())
+        spec = float(dd[dd["_rank"].isin([3, 4, 5])]["_cash"].sum())
+        return mega, growth, spec
+
+    wcap = {"Total": (r["ira"].get("wcap") or 0) + (r["llc"].get("wcap") or 0),
+            "IRA": r["ira"].get("wcap") or 0, "LLC": r["llc"].get("wcap") or 0}
+    green, red = P["green"], P["red"]
+    amber, ink, mut, line = P.get("amber", "#d97706"), P["ink"], P["mut"], P["line"]
+    scopes = [("Total", None, ink), ("IRA", "IRA", P["blue"]), ("LLC", "LLC", P.get("purple", P["blue"]))]
+    TOL = 3.0
+    TGT = {"Mega": (40, "floor"), "Growth": (40, "target"), "Spec": (20, "cap")}
+
+    def K(v):
+        return f"${abs(v) / 1000:.1f}K"
+
+    def status(kind, cur, target):
+        if kind == "floor":
+            return green
+        if kind == "target":
+            return red if cur > target + TOL else (green if cur < target - TOL else amber)
+        return red if cur >= target else (amber if cur >= target - 1 else green)
+
+    def gaptext(kind, cur, target, curd, wc):
+        gap = target / 100 * wc - curd                      # + = room to add · − = over
+        if kind == "floor":
+            return f"+{K(gap)}" if gap > 1000 else "on target"
+        if kind == "cap":
+            return f"{K(-gap)} over" if gap < 0 else f"+{K(gap)}"
+        if abs(cur - target) <= TOL:
+            return "on target"
+        return f"{K(-gap)} over" if gap < 0 else f"+{K(gap)}"
+
+    blocks = ""
+    for sname, acct, tint in scopes:
+        wc = wcap[sname]
+        if wc <= 0:
+            continue
+        mega, growth, spec = buckets(acct)
+        dep = mega + growth + spec
+        vals = {"Mega": mega, "Growth": growth, "Spec": spec}
+        rows = ""
+        for label in ("Mega", "Growth", "Spec"):
+            target, kind = TGT[label]
+            curd = vals[label]
+            cur = curd / wc * 100 if wc else 0
+            col = status(kind, cur, target)
+            dev = cur - target
+            frac = min(abs(dev) / 24, 1) * 50               # % of the half-bar
+            side = "right:50%;" if dev < 0 else "left:50%;"
+            rows += (f"<div class='pm-row'><span class='pm-lbl'>{label}</span>"
+                     f"<span class='pm-bar'><span class='pm-base'></span>"
+                     f"<span class='pm-fill' style='{side}width:{frac:.1f}%;background:{col}'></span>"
+                     f"<span class='pm-ctr'></span></span>"
+                     f"<span class='pm-val'><b style='color:{col}'>{cur:.0f}%</b> "
+                     f"<span style='color:{col}'>{gaptext(kind, cur, target, curd, wc)}</span></span></div>")
+        blocks += (f"<div class='pm-scope'><div class='pm-head'>"
+                   f"<span class='pm-name' style='color:{tint}'>{sname}</span>"
+                   f"<span class='pm-dep'>${dep:,.0f} deployed</span>"
+                   f"<span class='pm-wheel' style='color:{tint}'>${wc:,.0f}</span>"
+                   f"<span class='pm-wl'>wheel</span></div>{rows}</div>")
+
+    legend = (f"<div class='pm-leg'><span><i style='background:{red}'></i>Over · trim/stop</span>"
+              f"<span><i style='background:{amber}'></i>At the line</span>"
+              f"<span><i style='background:{green}'></i>Room to add · OK</span></div>")
+    css = f"""<style>
+.pm-scope{{margin-bottom:13px}}
+.pm-head{{display:flex;align-items:baseline;gap:7px;margin-bottom:7px}}
+.pm-name{{font-size:15px;font-weight:800}}
+.pm-dep{{font-size:11px;color:{mut};font-weight:600}}
+.pm-wheel{{margin-left:auto;font-size:14px;font-weight:800}}
+.pm-wl{{font-size:9px;color:{mut};font-weight:600}}
+.pm-row{{display:flex;align-items:center;gap:10px;margin:6px 0}}
+.pm-lbl{{width:54px;font-size:12px;font-weight:600;color:{mut}}}
+.pm-bar{{position:relative;flex:1;height:16px}}
+.pm-base{{position:absolute;left:0;right:0;top:7px;height:2px;background:{line};border-radius:1px}}
+.pm-ctr{{position:absolute;left:50%;top:0;bottom:0;width:2px;background:{ink};transform:translateX(-50%)}}
+.pm-fill{{position:absolute;top:4px;height:8px;border-radius:4px}}
+.pm-val{{width:150px;text-align:right;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}}
+.pm-val b{{font-size:14px}}
+.pm-leg{{display:flex;gap:16px;flex-wrap:wrap;margin-top:4px}}
+.pm-leg span{{display:inline-flex;align-items:center;gap:5px;font-size:10.5px;color:{mut}}}
+.pm-leg i{{width:8px;height:8px;border-radius:2px;display:inline-block}}
+</style>"""
+    return f"<div class='ck-card'>{tag}{css}<div style='margin-top:8px'>{blocks}{legend}</div></div>"
+
+
 def render(c: dict) -> None:
+    # 📈 Stock chart popup: a ticker link sets ?chart=… → open it, then consume the param so
+    # closing the dialog doesn't reopen it on the next rerun. (Reuses the Recovery/Scope chart.)
+    _cs = st.query_params.get("chart")
+    if _cs:
+        st.query_params.pop("chart")
+        from ui.pages.stock_scope import ticker_detail
+
+        @st.dialog(f"📈 {_cs}", width="large")
+        def _ck_chart_dialog():
+            ticker_detail(c, _cs)
+        _ck_chart_dialog()
+
     data = cc.board_data()
     if data is None:
         st.warning("Couldn't load the TradeLog tab.")
@@ -1878,19 +2310,29 @@ def render(c: dict) -> None:
     trend_badge = (f"<span class='ck-trend' style='color:{P['ink']};background:{_rcol}33;"
                    f"border:1px solid {_rcol}'>{regime_emoji} {regime_name}</span>")
 
-    html = f"""{ck._css(P)}{_extra_css(P)}
+    # Top block (market snapshot + regime cards) via st.html so each regime card's <details>
+    # "💵 cash targets" popup survives verbatim (st.markdown mangles <details>). The popup is a
+    # tiny in-card link that floats the cash-target table on click — space-saving, themed, no widget.
+    html_top = f"""{ck._css(P)}{_extra_css(P)}
     <div class="ck-wrap">
+      {_market_snapshot_html(P)}
       {_vol_board_html(c, P)}
+    </div>"""
+    st.html("\n".join(l.lstrip() for l in html_top.splitlines()))
+
+    html = f"""
+    <div class="ck-wrap">
       {_leap_alert(tdf, P)}
-      {_called_away_risk_card(tdf, c)}
       <div class="ck-brow">
         {_money_card(r, P)}
-        {_breaker_card(r, P, tdf)}
+        {_breaker_card(r, P, tdf, if_called=(st.query_params.get("spd") == "called"))}
         {_goalbar_card(_pd, P)}
       </div>
       {_summary_grid(r, P)}
       {_ytd_card(r, data.get("ext"), P, _perf_ytd_d)}
       {_perf}
+      {_portfolio_mix_card(tdf, r, P)}
+      {_cc_deploy_card(tdf, c)}
       <div class="ck-brow3">
         {_alloc_card(tdf, 'IRA', r['ira'], P)}
         {_alloc_card(tdf, 'LLC', r['llc'], P)}
@@ -1900,6 +2342,7 @@ def render(c: dict) -> None:
         {_expiry_summary_card(tdf, 'LLC', c)}
         {_expiry_summary_card(tdf, 'IRA', c)}
       </div>
+      {_price_moves_card(tdf, c)}
     </div>"""
     html = "\n".join(line.lstrip() for line in html.splitlines())
     st.markdown(html, unsafe_allow_html=True)
