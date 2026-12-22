@@ -27,7 +27,9 @@ import streamlit as st
 
 from services import gsheet, option_chain, yahoo
 from logic import csp_pricing
+from logic.market_calendar import market_expiry
 from ui.rules_card import rules_card
+from ui.account_table import account_summary, dot_for
 
 
 # ── parsers / formatters ─────────────────────────────────────────────────────
@@ -55,7 +57,8 @@ def _fridays(n: int = 10) -> list[date]:
     """The next `n` option-expiry Fridays, starting with this week's (or today if Friday)."""
     today = date.today()
     d = today + timedelta(days=(4 - today.weekday()) % 7)        # Mon=0 … Fri=4
-    return [d + timedelta(days=7 * i) for i in range(n)]
+    # roll each Friday back off market holidays (Christmas 12/25 → Thu 12/24)
+    return [market_expiry(d + timedelta(days=7 * i)) for i in range(n)]
 
 
 def _nearest_idx(dates: list[date], dte_target: int) -> int:
@@ -95,9 +98,18 @@ def _liquid(r, max_ratio: float = 2.5) -> bool:
     return True if ask <= 0 else ask <= bid * max_ratio
 
 
+# Feed-sanity tolerance: if the option chain's OWN spot disagrees with the trusted
+# spot (sheet Current Price) by more than this fraction, the snapshot is stale/bad —
+# common when the market is closed and CBOE's delayed feed froze at an old price. Its
+# strikes, greeks AND quotes are then all anchored to the wrong price (e.g. VRT Dec 11:
+# CBOE spot $188.70 vs real $170.46 → the $220 call shows Δ0.26/$4.70 when it's really
+# Δ0.06/$0.10). Refuse to price rather than return a confidently-wrong strike.
+_FEED_SPOT_TOL = 0.06
+
+
 @st.cache_data(ttl=120, show_spinner=False)
 def _pick(stock: str, spot: float, kind: str, target_delta: float, dte_target: int,
-          floor: float = 0.0, max_aor: float = 0.0) -> dict | None:
+          floor: float = 0.0, max_aor: float = 0.0, cboe_first: bool = True) -> dict | None:
     """The `kind` ('call'/'put') strike nearest `target_delta` at the expiry nearest
     `dte_target`. prem = (bid+mid)/2 blend; liquidity-guarded. `floor` (for a flipped
     ITM put → covered call) keeps strike ≥ floor.
@@ -111,9 +123,13 @@ def _pick(stock: str, spot: float, kind: str, target_delta: float, dte_target: i
     # ~15-min delayed. Far faster than RH (one HTTP call PER CONTRACT) across the whole book —
     # and a planning/projection tool doesn't need live-to-the-second marks.
     df = option_chain.load_chain(stock, max_dte=dte_target + 14,
-                                 lo_band=0.05, hi_band=0.45, cboe_first=True)
+                                 lo_band=0.05, hi_band=0.45, cboe_first=cboe_first)
     if df.empty or "type" not in df.columns:
         return None
+    # Feed-sanity: reject a stale/bad snapshot whose own spot contradicts the trusted spot.
+    chain_spot = _num(df["spot"].iloc[0]) if "spot" in df.columns and len(df) else 0.0
+    if chain_spot > 0 and spot > 0 and abs(chain_spot - spot) / spot > _FEED_SPOT_TOL:
+        return {"stale": True, "chain_spot": chain_spot}
     side = df[df["type"] == kind]
     if side.empty:
         return None
@@ -227,7 +243,7 @@ def _populate() -> dict:
 
 # ── Step 2: PRICE — fill each row off the live chain (slow) ───────────────────
 def _build_legs(pop: dict, call_delta, put_delta, call_dte, put_dte, progress=None,
-                max_aor: float = 0.0) -> list[dict]:
+                max_aor: float = 0.0, cboe_first: bool = True) -> list[dict]:
     price = call_delta is not None
     put_strikes = pop["put_strikes"]; call_strikes = pop["call_strikes"]
     legs: list[dict] = []
@@ -241,7 +257,7 @@ def _build_legs(pop: dict, call_delta, put_delta, call_dte, put_dte, progress=No
         leg = {"stock": stock, "acct": acct, "typ": typ, "qty": qty, "shares": sh, "cur": spot,
                "flip": False, "itm": False, "strike": None, "prem": None, "delta": None,
                "dte": None, "exp": None, "aor": None, "approx": False, "chg_pct": None,
-               "pl": 0.0, "cash": 0.0, "exp0": r.get("exp"),
+               "pl": 0.0, "cash": 0.0, "exp0": r.get("exp"), "stale": False,
                "ostrike": r.get("ostrike"), "omulti": r.get("omulti", False)}
         if not price:
             legs.append(leg)
@@ -254,25 +270,27 @@ def _build_legs(pop: dict, call_delta, put_delta, call_dte, put_dte, progress=No
             leg.update(strike=s["strike"], prem=s["prem"], delta=s["delta"], dte=s["dte"],
                        exp=s["exp"], aor=s["aor"], approx=s["approx"], chg_pct=s["chg_pct"])
 
+        def apply(s):                             # stale feed → flag, don't price; else fill
+            if not s:
+                return
+            if s.get("stale"):
+                leg["stale"] = True
+            else:
+                fill(s)
+
         if typ == "CALL":
             itm_ks = [k for k in call_strikes.get((stock, acct), []) if spot and spot > k]
             if itm_ks:                            # ITM call → called away, no next cycle
                 leg.update(itm=True, strike=min(itm_ks), prem=0.0, dte=0, aor=0.0)
             else:
-                s = _pick(stock, spot, "call", call_delta, call_dte, max_aor=max_aor)
-                if s:
-                    fill(s)
+                apply(_pick(stock, spot, "call", call_delta, call_dte, max_aor=max_aor, cboe_first=cboe_first))
         else:  # PUT
             itm_ks = [k for k in put_strikes.get((stock, acct), []) if spot and spot < k]
             if itm_ks:                            # ITM put → flip to covered call floored at put strike
                 leg["flip"] = True; leg["typ"] = "CALL→"
-                s = _pick(stock, spot, "call", call_delta, call_dte, floor=max(itm_ks), max_aor=max_aor)
-                if s:
-                    fill(s)
+                apply(_pick(stock, spot, "call", call_delta, call_dte, floor=max(itm_ks), max_aor=max_aor, cboe_first=cboe_first))
             else:
-                s = _pick(stock, spot, "put", put_delta, put_dte, max_aor=max_aor)
-                if s:
-                    fill(s)
+                apply(_pick(stock, spot, "put", put_delta, put_dte, max_aor=max_aor, cboe_first=cboe_first))
 
         if leg["strike"]:
             leg["pl"] = (leg["prem"] or 0) * qty * 100            # premium $ this cycle
@@ -345,41 +363,144 @@ def _proj_html(c: dict, label: str, today: float, prem: float, upside: float,
             f"</div></div>")
 
 
+def _income_pdf(P: dict) -> bytes:
+    """Income Planner result as a landscape PDF: settings → TOTAL PORTFOLIO equation → per-account
+    projection → priced positions. Light theme for print."""
+    from io import BytesIO
+    from reportlab.lib.pagesizes import letter, landscape
+    from reportlab.lib import colors as rc
+    from reportlab.lib.units import inch
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+
+    POS = rc.HexColor("#1a7f37"); NEG = rc.HexColor("#cf222e"); ACC = rc.HexColor("#117d70")
+    GOLD = rc.HexColor("#9a6700"); MUT = rc.HexColor("#6b7280"); INK = rc.HexColor("#111827")
+    HEADBG = rc.HexColor("#1f2937"); LINE = rc.HexColor("#d0d7de"); BAND = rc.HexColor("#f6f8fa")
+
+    def m(v):  # full dollars
+        return ("-$" if v < 0 else "$") + f"{abs(v):,.0f}"
+    styles = getSampleStyleSheet()
+    h1 = ParagraphStyle("h1", parent=styles["Title"], fontSize=17, textColor=INK, alignment=0, spaceAfter=1)
+    meta = ParagraphStyle("meta", parent=styles["Normal"], fontSize=8.5, textColor=MUT, spaceAfter=6)
+    sec = ParagraphStyle("sec", parent=styles["Normal"], fontSize=11, textColor=HEADBG, fontName="Helvetica-Bold", spaceBefore=10, spaceAfter=3)
+    story = []
+    story.append(Paragraph("Income Planner", h1))
+    story.append(Paragraph(f"{date.today():%Y-%m-%d} &nbsp;·&nbsp; calls {P['cd']}Δ {P['cexp']} &nbsp;·&nbsp; "
+                           f"puts {P['pd']}Δ {P['pexp']}" + (f" &nbsp;·&nbsp; cap {P['maxaor']}%" if P['maxaor'] else "")
+                           + " &nbsp;·&nbsp; if every leg plays out this cycle", meta))
+
+    tbl_base = [("FONTNAME",(0,0),(-1,0),"Helvetica-Bold"),("BACKGROUND",(0,0),(-1,0),HEADBG),
+                ("TEXTCOLOR",(0,0),(-1,0),rc.white),("FONTSIZE",(0,0),(-1,-1),8.5),
+                ("GRID",(0,0),(-1,-1),0.4,LINE),("ALIGN",(1,0),(-1,-1),"RIGHT"),("ALIGN",(0,0),(0,-1),"LEFT"),
+                ("VALIGN",(0,0),(-1,-1),"MIDDLE"),("TOPPADDING",(0,0),(-1,-1),4),("BOTTOMPADDING",(0,0),(-1,-1),4),
+                ("LEFTPADDING",(0,0),(-1,-1),6),("RIGHTPADDING",(0,0),(-1,-1),6)]
+
+    # TOTAL PORTFOLIO equation
+    def eqtile(lbl, val, col):
+        return Paragraph(f"<font size=7.5 color='#6b7280'>{lbl}</font><br/><font size=13 color='{col}'><b>{val}</b></font>", styles["Normal"])
+    eq = Table([[eqtile("CURRENT PORTFOLIO", m(P["grand_today"]), "#111827"),
+                 eqtile("+ PREMIUM", "+" + m(P["prem_t"]), "#1a7f37"),
+                 eqtile("+ UPSIDE", "+" + m(P["up_t"]), "#1a7f37"),
+                 eqtile("= PROJECTED", m(P["g_proj"]) + f"  (+{P['g_pct']:.1f}%)", "#117d70")]],
+                colWidths=[2.5*inch, 2.0*inch, 2.0*inch, 3.0*inch])
+    eq.setStyle(TableStyle([("BOX",(0,0),(-1,-1),0.5,LINE),("INNERGRID",(0,0),(-1,-1),0.5,LINE),
+                            ("VALIGN",(0,0),(-1,-1),"TOP"),("TOPPADDING",(0,0),(-1,-1),9),
+                            ("BOTTOMPADDING",(0,0),(-1,-1),9),("LEFTPADDING",(0,0),(-1,-1),11)]))
+    story.append(eq); story.append(Spacer(1, 6))
+    story.append(Paragraph(f"current = {m(P['wheel_today'])} wheel + {m(P['nonwheel'])} retirement (Rollover + Roth, flat)", meta))
+
+    # per-account projection
+    story.append(Paragraph("By account", sec))
+    acc = [["Account", "Today", "+ Premium", "+ Upside", "= Projected"]]
+    for lbl, td, pr, uptp in [("IRA + LLC wheel", P["wheel_today"], P["prem_t"], P["up_t"]),
+                              ("IRA", P["cap_ira"], P["prem_i"], P["up_i"]),
+                              ("LLC", P["cap_llc"], P["prem_l"], P["up_l"])]:
+        acc.append([lbl, m(td), "+" + m(pr), "+" + m(uptp), m(td + pr + uptp)])
+    at = Table(acc, colWidths=[2.0*inch, 1.7*inch, 1.6*inch, 1.6*inch, 1.8*inch], repeatRows=1)
+    at.setStyle(TableStyle(tbl_base + [("TEXTCOLOR",(2,1),(3,-1),POS),("TEXTCOLOR",(4,1),(4,-1),ACC)]))
+    story.append(at)
+
+    # positions
+    story.append(Paragraph("Positions (priced)", sec))
+    _avg = gsheet.recovery_avg_cost(); _orig = gsheet.assignment_strike()
+    head = ["Stock","Account","Type","Current","New Strike","Δ","Profit/Loss","AOR","Avg Cost","Prem","Qty","Orig Strike","Cur Strike","Cash Reserved"]
+    data = [head]; cmds = []
+    for L in P["legs"]:
+        if not L.get("strike"):
+            continue
+        base = "Put" if "PUT" in L["typ"] else "Call"
+        typ = base + (" called" if L.get("itm") else " flip→CC" if L.get("flip") else "")
+        d = f"{L['delta']:.2f}" if L.get("delta") is not None else "—"
+        ost = L.get("ostrike"); ost_s = (f"${ost:,.2f}" + ("·+" if L.get("omulti") else "")) if ost else "—"
+        a = _avg.get((L["stock"].upper(), L["acct"].upper())); o = _orig.get((L["stock"].upper(), L["acct"].upper()))
+        data.append([L["stock"], L["acct"], typ, f"${L['cur']:,.2f}" if L["cur"] else "—",
+                     f"${L['strike']:,.2f}", d, m(L["pl"]),
+                     f"{L['aor']:.0f}%" if (L["cash"] and L["aor"]) else "—",
+                     f"${a:,.2f}" if a else "—", f"${L['prem']:,.2f}" if L.get("prem") is not None else "—",
+                     str(int(L["qty"])), f"${o:,.2f}" if o else "—", ost_s,
+                     m(L["cash"]) if L["cash"] else "—"])
+        ri = len(data) - 1
+        if L["pl"] > 0: cmds.append(("TEXTCOLOR",(6,ri),(6,ri),POS))
+    pt = Table(data, colWidths=[0.6*inch,0.6*inch,0.8*inch,0.7*inch,0.8*inch,0.45*inch,0.85*inch,0.5*inch,
+                                0.75*inch,0.6*inch,0.4*inch,0.8*inch,0.8*inch,0.85*inch], repeatRows=1)
+    pt.setStyle(TableStyle(tbl_base + [("BACKGROUND",(0,1),(-1,-1),rc.white)] + cmds))
+    story.append(pt)
+
+    buf = BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(letter), leftMargin=0.35*inch, rightMargin=0.35*inch,
+                            topMargin=0.4*inch, bottomMargin=0.4*inch, title="Income Planner")
+    doc.build(story)
+    return buf.getvalue()
+
+
 def render(c: dict) -> None:
     # ── control bar: Δ steppers · expiry dropdowns · Go (price) · Refresh (rebuild) ──
-    cc1, cc2, cma, cc3, cc4, cg, crf = st.columns(
-        [1.0, 1.0, 1.0, 0.95, 0.95, 0.8, 0.85], vertical_alignment="bottom")
+    cc1, cc2, cma, ccb, cc3, cc4, cg, crf, cpdf = st.columns(
+        [1.1, 1.1, 1.05, 0.95, 1.0, 1.0, 0.5, 0.5, 0.5], vertical_alignment="bottom")
     cd_i = cc1.number_input("Call Δ", min_value=5, max_value=50, value=25, step=5, key="inc_cd")
     pd_i = cc2.number_input("Put Δ", min_value=5, max_value=50, value=25, step=5, key="inc_pd")
-    maxaor_i = cma.number_input("Max AOR %", min_value=10, max_value=100, value=45, step=1,
+    maxaor_i = cma.number_input("Max AOR %", min_value=10, max_value=100, value=100, step=1,
                                 key="inc_maxaor",
                                 help="Caps annualized return — lower it to push strikes further "
                                      "OTM for MORE upside room (e.g. 45 → 36)")
+    # Data feed: CBOE (fast bulk, ~15-min delayed — can go stale after hours) vs Robinhood LIVE
+    # (accurate even after close, but slower per-contract). Mirrors the Recovery tool's toggle.
+    ccb.markdown("<div style='font-size:0.875rem;margin-bottom:0.3rem;white-space:nowrap;'>CBOE only</div>",
+                 unsafe_allow_html=True)
+    cbo = ccb.checkbox("CBOE only", value=True, key="inc_cboe", label_visibility="collapsed",
+                       help="Fast bulk CBOE feed (one request, real delta, ~15-min delayed). After hours its "
+                            "spot can go stale → '⚠ stale feed'. UNCHECK for Robinhood LIVE prices — accurate "
+                            "after close, but slower (per-contract pull).")
     fris = _fridays()
     didx = _nearest_idx(fris, 21)
     c_exp = cc3.selectbox("Call expiry", fris, index=didx, format_func=_fri_label, key="inc_cexp")
     p_exp = cc4.selectbox("Put expiry", fris, index=didx, format_func=_fri_label, key="inc_pexp")
     cdte_v = (c_exp - date.today()).days
     pdte_v = (p_exp - date.today()).days
-    go = cg.button("▶ Go", use_container_width=True, type="primary",
-                   help="Pull the option chains + price every row at these settings")
-    refresh = crf.button("↻ Refresh", use_container_width=True,
-                         help="Rebuild the table from TradeLog (fast — no chains)")
+    go = cg.button("▶", use_container_width=True, type="primary",
+                   help="Go — pull the option chains + price every row at these settings")
+    refresh = crf.button("↻", use_container_width=True,
+                         help="Refresh — rebuild the table from TradeLog (fast, no chains)")
+    pdf_slot = cpdf.empty()        # ⬇ PDF button — filled once the book is priced
 
     # Step 1 — POPULATE on first visit and on ↻ Refresh (a Refresh drops prior pricing).
     if refresh:
         st.cache_data.clear()
         st.session_state.pop("inc_committed", None)
+        st.session_state.pop("inc_legs", None)
         st.session_state["inc_pop"] = _populate()
     if "inc_pop" not in st.session_state:
         st.session_state["inc_pop"] = _populate()
 
-    # Step 2 — PRICE on ▶ Go: commit the settings + pull fresh chains.
+    # Step 2 — PRICE on ▶ Go: commit the settings + pull fresh chains. The priced legs are CACHED in
+    # session_state so ONLY ▶ Go re-scans — every other interaction (filters, sort, PDF download) reuses
+    # the stored result instead of re-pulling all 37 chains.
     if go:
         st.cache_data.clear()
         st.session_state["inc_committed"] = {"cd": int(cd_i), "pd": int(pd_i),
                                              "cdte": int(cdte_v), "pdte": int(pdte_v),
-                                             "maxaor": int(maxaor_i)}
+                                             "maxaor": int(maxaor_i), "cboe": bool(cbo)}
+        st.session_state.pop("inc_legs", None)               # force a fresh pricing pass on this Go
 
     pop = st.session_state.get("inc_pop") or {}
     if pop.get("empty"):
@@ -394,18 +515,22 @@ def render(c: dict) -> None:
         put_delta = committed["pd"] / 100.0
         call_dte, put_dte = committed["cdte"], committed["pdte"]
         max_aor = float(committed.get("maxaor") or 0)
+        cboe_only = bool(committed.get("cboe", True))        # feed chosen at Go time
         csel, psel = f"{committed['cd']}Δ", f"{committed['pd']}Δ"
-        _total = len(pop["rows"])
-        _bar = st.progress(0.0, text=f"Pulling option chains… 0/{_total}")
+        legs = st.session_state.get("inc_legs")
+        if legs is None:                                     # price ONCE (right after ▶ Go), then cache it
+            _total = len(pop["rows"])
+            _bar = st.progress(0.0, text=f"Pulling option chains… 0/{_total}")
 
-        def _on(i, total, stock):
-            _bar.progress(i / total, text=f"Pricing {stock} … {i}/{total}")
+            def _on(i, total, stock):
+                _bar.progress(i / total, text=f"Pricing {stock} … {i}/{total}")
 
-        legs = _build_legs(pop, call_delta, put_delta, call_dte, put_dte,
-                           progress=_on, max_aor=max_aor)
-        _bar.empty()
+            legs = _build_legs(pop, call_delta, put_delta, call_dte, put_dte,
+                               progress=_on, max_aor=max_aor, cboe_first=cboe_only)
+            _bar.empty()
+            st.session_state["inc_legs"] = legs
     else:
-        legs = _build_legs(pop, None, None, None, None)      # skeleton only
+        legs = _build_legs(pop, None, None, None, None)      # skeleton only (cheap — no chains)
         csel = psel = ""
 
     # ── Projected portfolio header (meaningful once priced) ──
@@ -486,12 +611,51 @@ def render(c: dict) -> None:
             f"<span style='font-size:14px;font-weight:900;color:{c['pos']};background:{c['pos']}1f;"
             f"border-radius:8px;padding:3px 10px;'>+{_money(g_gain)} · +{g_pct:.1f}%</span></div>"
             f"{eq}{retnote}</div>", unsafe_allow_html=True)
-        # wheel sleeve (IRA+LLC) — was the hero, now the second line
-        st.markdown(_proj_html(c, "IRA+LLC wheel", wheel_today, prem_t, up_t, ath=ath_ira + ath_llc),
-                    unsafe_allow_html=True)
-        ci, cl = st.columns(2)
-        ci.markdown(_proj_html(c, "IRA", cap_ira, prem_i, up_i, ath=ath_ira), unsafe_allow_html=True)
-        cl.markdown(_proj_html(c, "LLC", cap_llc, prem_l, up_l, ath=ath_llc), unsafe_allow_html=True)
+        # ── Per-account summary — shared Recovery-Portfolio-style table (consistent across tools) ──
+        n_ira = sum(1 for L in inc if L["acct"] == "IRA")
+        n_llc = sum(1 for L in inc if L["acct"] == "LLC")
+
+        def _ath_cell(today, ath):
+            if ath and ath > 0:
+                dd = (today / ath - 1) * 100
+                return (f"{_money(ath)}<div style='font-size:10px;font-weight:700;"
+                        f"color:{c['neg'] if dd < 0 else c['pos']};'>{dd:+.1f}%</div>")
+            return "—"
+
+        def _acc_row(label, n, today, ath, prem, up, total=False):
+            proj = today + prem + up
+            pct = (prem + up) / today * 100 if today else 0.0
+            return {"dot": None if total else dot_for(label), "total": total, "cells": [
+                (label, "left", c["text"], 800),
+                (str(n), "center", c["muted"], 600),
+                (_money(today), "right", c["text"], 700),
+                (_ath_cell(today, ath), "right", c["muted"], 600),
+                ("+" + _money(prem), "right", c["pos"], 700),
+                ("+" + _money(up), "right", c["pos"], 700),
+                (_money(proj), "right", c.get("accent", c["text"]), 800),
+                (f"+{pct:.1f}%", "right", c["pos"], 800),
+            ]}
+
+        _ihdrs = [("Account", "left"), ("Legs", "center"), ("Today", "right"), ("ATH", "right"),
+                  ("+ Premium", "right"), ("+ Upside", "right"), ("Projected", "right"), ("↑ %", "right")]
+        _irows = [_acc_row("IRA", n_ira, cap_ira, ath_ira, prem_i, up_i),
+                  _acc_row("LLC", n_llc, cap_llc, ath_llc, prem_l, up_l),
+                  _acc_row("WHEEL TOTAL", covered, wheel_today, 0, prem_t, up_t, total=True)]
+        st.markdown(account_summary(c, _ihdrs, _irows), unsafe_allow_html=True)
+
+        # ⬇ PDF — fill the reserved control-bar slot now that everything is computed
+        try:
+            _P = dict(cd=int(cd_i), pd=int(pd_i), maxaor=int(max_aor), csel=csel, psel=psel,
+                      cexp=_fri_label(c_exp), pexp=_fri_label(p_exp), grand_today=grand_today,
+                      prem_t=prem_t, up_t=up_t, g_proj=g_proj, g_gain=g_gain, g_pct=g_pct,
+                      wheel_today=wheel_today, nonwheel=nonwheel, cap_ira=cap_ira, prem_i=prem_i,
+                      up_i=up_i, cap_llc=cap_llc, prem_l=prem_l, up_l=up_l, legs=legs)
+            pdf_slot.download_button("⬇", data=_income_pdf(_P), use_container_width=True,
+                                     file_name=f"JP_Income_Planner_{date.today():%Y-%m-%d}.pdf",
+                                     mime="application/pdf",
+                                     help="Download the income projection + positions as a PDF")
+        except Exception as e:
+            pdf_slot.caption(f"PDF n/a: {e}")
     else:
         st.info(f"Table built from TradeLog — {len(pop['rows'])} open legs. "
                 f"Press ▶ Go to pull the chains and price every row.")
@@ -605,8 +769,12 @@ def _summary(c: dict, legs: list[dict], leap_cash: dict, leap_ct: dict, cash_by_
 # ── positions table (A–L sheet layout) with color-coded Opt-Typ pills + strikes ──
 def _positions(c: dict, legs: list[dict], priced: bool) -> None:
     gold = c.get("gold", "#f5c518")
-    hdrs = ("STOCK", "ACCOUNT", "OPT TYP", "CURRENT PRICE", "ORIG STRIKE", "STRIKE PRICE", "PREM",
-            "QTY", "PROFIT LOSS", "AOR", "CASH RESERVED")
+    # Column order (Jigar Dec 11): decision columns first — NEW STRIKE · P/L · AOR up front,
+    # then AVG COST · PREM · QTY, then the reference strikes + cash reserved.
+    hdrs = ("STOCK", "ACCOUNT", "TYPE", "CURRENT", "NEW STRIKE", "PROFIT/LOSS", "AOR", "AVG COST",
+            "PREM", "QTY", "ORIG STRIKE", "CUR STRIKE", "CASH RESERVED")
+    avgmap = gsheet.recovery_avg_cost()        # {(STOCK, ACCT): Fidelity avg cost} from RecoveryPortfolio tab
+    origmap = gsheet.assignment_strike()       # {(STOCK, ACCT): PUT-assignment strike} = ORIG STRIKE
     # per-group column header (repeated inside each expiry group so each batch reads as its own table)
     ghdr = "".join(f"<td style='background:{c['panel']};color:{c['muted']};"
                    f"border:1px solid {c['border']};padding:6px 12px;text-align:{'left' if i < 3 else 'right'};"
@@ -636,28 +804,36 @@ def _positions(c: dict, legs: list[dict], priced: bool) -> None:
                                       or ("PUT" in L["typ"] and s <= L["cur"])) else c["neg"]
         else:
             strike_col = c["muted"]
-        strike_html = (dash if not s else
-                       f"{_m2(s)}"
-                       + (f" <span style='font-size:10px;color:{c['muted']};font-weight:600;'>Δ{L['delta']:.2f}</span>"
-                          if L["delta"] is not None else "")
-                       + (f" <span style='font-size:9px;color:{c['muted']};'>~est</span>" if L["approx"] else ""))
+        if not s and L.get("stale"):
+            strike_col = c.get("warn", "#d97706")
+            strike_html = ("<span style='font-size:10.5px;font-weight:700;'>⚠ stale feed</span>")
+        else:
+            strike_html = (dash if not s else
+                           f"{_m2(s)}"
+                           + (f" <span style='font-size:10px;color:{c['muted']};font-weight:600;'>Δ{L['delta']:.2f}</span>"
+                              if L["delta"] is not None else "")
+                           + (f" <span style='font-size:9px;color:{c['muted']};'>~est</span>" if L["approx"] else ""))
 
         aor_txt = (f"{L['aor']:.0f}%" if (L["cash"] and L["aor"]) else dash)
-        # ORIG STRIKE = this position's existing strike in TradeLog (where it sits today).
+        # CUR STRIKE = this position's EXISTING open-CC strike in TradeLog (where it sits today).
         ostr = L.get("ostrike")
         ostr_txt = (_m2(ostr) + ("·+" if L.get("omulti") else "")) if ostr else "—"
+        _a = avgmap.get((L["stock"].upper(), L["acct"].upper()))      # Fidelity avg cost (RecoveryPortfolio tab)
+        _o = origmap.get((L["stock"].upper(), L["acct"].upper()))     # PUT-assignment strike (TradeLog)
         cells = [
-            (L["stock"], "left", c["text"], 800),
-            (L["acct"], "left", c["muted"], 700),
-            (pill, "left", c["text"], 700),
-            (_m2(L["cur"]) if L["cur"] else "—", "right", c["muted"], 600),
-            (ostr_txt, "right", c["muted"], 700),
-            (strike_html, "right", strike_col, 800),
-            (_m2(L["prem"]) if L["prem"] is not None else dash, "right", c["muted"], 600),
-            (f"{int(L['qty'])}", "right", c["muted"], 600),
-            (_money(L["pl"]) if L["strike"] else dash, "right", c["pos"] if L["pl"] > 0 else c["muted"], 800),
-            (aor_txt, "right", c.get("warn", c["text"]), 800),
-            (_money(L["cash"]) if L["cash"] else dash, "right", c["text"], 700),
+            (L["stock"], "left", c["text"], 800),                       # STOCK
+            (L["acct"], "left", c["muted"], 700),                       # ACCOUNT
+            (pill, "left", c["text"], 700),                             # TYPE
+            (_m2(L["cur"]) if L["cur"] else "—", "right", c["muted"], 600),   # CURRENT
+            (strike_html, "right", strike_col, 800),               # NEW STRIKE (the tool's suggestion) + Δ
+            (_money(L["pl"]) if L["strike"] else dash, "right", c["pos"] if L["pl"] > 0 else c["muted"], 800),  # PROFIT/LOSS
+            (aor_txt, "right", c.get("warn", c["text"]), 800),         # AOR
+            (f"${_a:,.2f}" if _a else "—", "right", c["text"], 700),    # AVG COST (Fidelity avg)
+            (_m2(L["prem"]) if L["prem"] is not None else dash, "right", c["muted"], 600),  # PREM
+            (f"{int(L['qty'])}", "right", c["muted"], 600),            # QTY
+            (f"${_o:,.2f}" if _o else "—", "right", c["muted"], 600),   # ORIG STRIKE (assignment price)
+            (ostr_txt, "right", c["muted"], 700),                  # CUR STRIKE (your existing open CC)
+            (_money(L["cash"]) if L["cash"] else dash, "right", c["text"], 700),  # CASH RESERVED
         ]
         tds = "".join(f"<td style='border:1px solid {c['border']};padding:7px 12px;text-align:{al};"
                       f"color:{cl};font-weight:{fw};white-space:nowrap;font-size:13px;'>{v}</td>"
@@ -704,14 +880,20 @@ def _positions(c: dict, legs: list[dict], priced: bool) -> None:
         members_sorted = sorted(members, key=lambda L: (L["stock"], L["acct"], L["typ"]))
         rows_html = "".join(_row_html(L) for L in members_sorted)
         # TOTAL footer for the batch (premium = Σ projected P/L, cash = Σ reserved)
-        trow = (_tcell("TOTAL", "left", c["text"], 900) + _tcell("", "left", c["muted"], 600)
-                + _tcell("", "left", c["muted"], 600) + _tcell("", "right", c["muted"], 600)
-                + _tcell("", "right", c["muted"], 600) + _tcell("", "right", c["muted"], 600)
-                + _tcell("", "right", c["muted"], 600)
-                + _tcell(f"{int(qty_g)}", "right", c["muted"], 700)
-                + _tcell(_money(prem_g), "right", c["pos"], 900)
-                + _tcell("", "right", c["muted"], 600)
-                + _tcell(_money(cash_g), "right", c["text"], 900))
+        # 13 cells to match hdrs: STOCK·ACCOUNT·TYPE·CURRENT·NEW STRIKE·PROFIT/LOSS·AOR·AVG COST·PREM·QTY·ORIG STRIKE·CUR STRIKE·CASH RESERVED
+        trow = (_tcell("TOTAL", "left", c["text"], 900)
+                + _tcell("", "left", c["muted"], 600)           # ACCOUNT
+                + _tcell("", "left", c["muted"], 600)           # TYPE
+                + _tcell("", "right", c["muted"], 600)          # CURRENT
+                + _tcell("", "right", c["muted"], 600)          # NEW STRIKE
+                + _tcell(_money(prem_g), "right", c["pos"], 900)      # PROFIT/LOSS
+                + _tcell("", "right", c["muted"], 600)          # AOR
+                + _tcell("", "right", c["muted"], 600)          # AVG COST
+                + _tcell("", "right", c["muted"], 600)          # PREM
+                + _tcell(f"{int(qty_g)}", "right", c["muted"], 700)   # QTY
+                + _tcell("", "right", c["muted"], 600)          # ORIG STRIKE
+                + _tcell("", "right", c["muted"], 600)          # CUR STRIKE
+                + _tcell(_money(cash_g), "right", c["text"], 900))    # CASH RESERVED
         # each batch = its own mini-table: [gap] · title bar · its own column header · rows · TOTAL
         body += (spacer if gi else "") + ghead + f"<tr>{ghdr}</tr>" + rows_html + f"<tr>{trow}</tr>"
 

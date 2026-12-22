@@ -70,44 +70,109 @@ def market_context() -> dict:
     return out
 
 
-def _market_open_now() -> bool:
-    """True during US cash-session hours (ET weekday 09:30–16:00)."""
+def _market_session() -> str:
+    """Which US-equity session we're in (ET): 'open' (weekday 09:30–16:00),
+    'preopen' (weekday 00:00–09:30 — overnight/pre-open), else 'afterhours'
+    (weekday ≥16:00, or weekend)."""
     try:
         from zoneinfo import ZoneInfo
         now = dt.datetime.now(ZoneInfo("America/New_York"))
     except Exception:
-        return False
+        return "afterhours"
     if now.weekday() >= 5:                                  # Sat/Sun
-        return False
+        return "afterhours"
     t = now.hour * 60 + now.minute
-    return 570 <= t < 960                                   # 9:30 → 16:00 ET
+    if 570 <= t < 960:                                      # 9:30 → 16:00 ET
+        return "open"
+    if t < 570:                                             # 00:00 → 9:30 ET
+        return "preopen"
+    return "afterhours"                                     # 16:00 → 24:00 ET
+
+
+def _daily_chg(sym: str) -> tuple[float, float] | None:
+    """(last_close, fractional change) from the last two DAILY closes — reliable, matches
+    the regular-session % you see on Yahoo. `fast_info.previous_close` is unreliable (can be
+    two sessions stale), so we never use it for the % here. Fallback when the chart API fails."""
+    try:
+        import yfinance as yf
+        h = yf.Ticker(sym).history(period="5d")
+        closes = [float(x) for x in h["Close"].tolist() if x == x]   # drop NaN
+        if len(closes) >= 2 and closes[-2]:
+            return closes[-1], closes[-1] / closes[-2] - 1
+    except Exception:
+        pass
+    return None
+
+
+def _chart_quote(sym: str) -> dict | None:
+    """Yahoo chart API (incl. pre/post) → the regular price, the prior close, and the latest
+    extended-hours (post- or pre-market) move vs the regular close. Mirrors the iPhone
+    MarketData.quote(). Returns {price, prev, ah, ah_pre} or None.
+    `ah` is a fraction (e.g. +0.0005) or None when there's no extended print yet."""
+    try:
+        import requests
+        from urllib.parse import quote as _q
+        url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{_q(sym)}"
+               "?includePrePost=true&interval=5m&range=1d")
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
+        res = (r.json().get("chart", {}).get("result") or [None])[0]
+        if not res:
+            return None
+        meta = res.get("meta", {}) or {}
+        price = meta.get("regularMarketPrice")
+        if not price or price <= 0:
+            return None
+        prev = meta.get("chartPreviousClose") or meta.get("previousClose") or price
+        ah, ah_pre = None, False
+        reg_time = meta.get("regularMarketTime")
+        reg_start = (((meta.get("currentTradingPeriod") or {}).get("regular") or {}).get("start"))
+        ts = res.get("timestamp") or []
+        closes = (((res.get("indicators") or {}).get("quote") or [{}])[0].get("close")) or []
+        if reg_time and ts and closes:
+            n = min(len(ts), len(closes))
+            for i in range(n - 1, -1, -1):
+                if ts[i] > reg_time + 60 and isinstance(closes[i], (int, float)):
+                    ah = closes[i] / price - 1
+                    ah_pre = bool(reg_start and ts[i] < reg_start)
+                    break
+        return {"price": float(price), "prev": float(prev), "ah": ah, "ah_pre": ah_pre}
+    except Exception:
+        return None
 
 
 @cached(TTL["price"])
 def index_quotes() -> dict:
-    """SPY & QQQ for the VIX strip. During cash hours → the ETF's own last/prev
-    (regular-session % change). When closed → the index future (ES=F / NQ=F) so a
-    pre-open read shows where the market is pointing. Each value:
-    {px, chg, fut} — chg is a fraction, fut True when it's the futures proxy.
+    """SPY & QQQ for the market strip, session-aware (Jigar Dec 9):
+      • cash hours (09:30–16:00) and after-hours (≥16:00) → the ETF's regular-session % change
+        (matches Yahoo — e.g. QQQ +0.61%), PLUS the after-hours move as `ah` (· AH chip);
+      • pre-open (00:00–09:30) → the index future (ES=F / NQ=F) so the morning read shows where
+        the market is pointing (marked ·fut).
+    Each value: {px, chg, fut, ah?, ah_pre?} — chg/ah fractions; fut True only pre-open.
     {} on total failure so the caller can hide the chips."""
-    live = _market_open_now()
-    pairs = {"SPY": "SPY", "QQQ": "QQQ"} if live else {"SPY": "ES=F", "QQQ": "NQ=F"}
+    session = _market_session()
+    use_fut = session == "preopen"
     out: dict = {}
-    try:
-        import yfinance as yf
-        for label, sym in pairs.items():
-            try:
-                fi = yf.Ticker(sym).fast_info
-                last = fi.get("last_price") if isinstance(fi, dict) else fi.last_price
-                prev = fi.get("previous_close") if isinstance(fi, dict) else fi.previous_close
-                if last and prev:
-                    out[label] = {"px": float(last),
-                                  "chg": float(last) / float(prev) - 1,
-                                  "fut": not live}
-            except Exception:
-                continue
-    except Exception:
-        return {}
+    if use_fut:
+        for label, sym in {"SPY": "ES=F", "QQQ": "NQ=F"}.items():
+            cq = _chart_quote(sym)
+            if cq and cq["prev"]:
+                out[label] = {"px": cq["price"], "chg": cq["price"] / cq["prev"] - 1, "fut": True}
+            else:
+                dc = _daily_chg(sym)
+                if dc:
+                    out[label] = {"px": dc[0], "chg": dc[1], "fut": True}
+    else:
+        for label, sym in {"SPY": "SPY", "QQQ": "QQQ"}.items():
+            cq = _chart_quote(sym)
+            if cq and cq["prev"]:
+                d = {"px": cq["price"], "chg": cq["price"] / cq["prev"] - 1, "fut": False}
+                if cq["ah"] is not None:
+                    d["ah"] = cq["ah"]; d["ah_pre"] = cq["ah_pre"]
+                out[label] = d
+            else:
+                dc = _daily_chg(sym)
+                if dc:
+                    out[label] = {"px": dc[0], "chg": dc[1], "fut": False}
     return out
 
 

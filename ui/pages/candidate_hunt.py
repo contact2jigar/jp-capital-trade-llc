@@ -9,12 +9,35 @@ from __future__ import annotations
 
 import streamlit as st
 
+from datetime import date, timedelta
+
 from logic import action_queue as aq
 from logic import candidate_hunt as hunt
 from logic import gtc_orders as gtco
 from logic import monitor as mb
+from logic.market_calendar import market_expiry
 from services import gsheet, yahoo
 from ui import state
+
+
+def _radar_expiries(n: int = 8) -> list[tuple[str, str]]:
+    """Next `n` holiday-adjusted weekly-expiry dates from tomorrow, as (iso, 'Jan 08 (25d)')
+    for the Decision Desk's expiry picker (a holiday Friday rolls back a day — e.g. Jan 1 → Dec 31)."""
+    today = date.today()
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    d = today + timedelta(days=1)
+    while len(out) < n:
+        if d.weekday() == 4:                           # nominal weekly-expiry Friday
+            exp = market_expiry(d)                      # roll off market holidays
+            iso = exp.isoformat()
+            if iso not in seen:
+                seen.add(iso)
+                out.append((iso, f"{exp:%b %d} ({(exp - today).days}d)"))
+            d += timedelta(days=7)
+        else:
+            d += timedelta(days=1)
+    return out
 
 _SETUP_ICON = {"IV Drop": "📄", "IV Drop 2-Day": "📄", "Reversal": "🔄",
                "Deep Value": "💎", "Quality Pullback": "🏅", "Mid-Band": "🎯",
@@ -212,10 +235,10 @@ def _cap_cell(c, acct_res):
 
 
 def _decisions_table(c, rows):
-    cols = ["Ticker", "Setup", "Type", "Current", "%Chg", "Off High", "4mo ↓", "Strike", "Strike ↓",
+    cols = ["Ticker", "Setup", "Type", "Current", "%Chg", "↓ 52w Hi", "↓ 4mo Hi", "Strike", "Strike ↓",
             "Expiry", "Δ", "Prem", "AOR", "IV", "P/E", "RSI", "BB", "Earnings", "Financials", "Cash",
             "IRA", "LLC", "Decision", "Industry", "Why", "Company"]
-    aligns = {"Current": "right", "%Chg": "right", "Off High": "right", "4mo ↓": "right",
+    aligns = {"Current": "right", "%Chg": "right", "↓ 52w Hi": "right", "↓ 4mo Hi": "right",
               "Strike": "right", "Strike ↓": "right", "Δ": "center", "Prem": "right", "AOR": "center",
               "IV": "center", "P/E": "center", "RSI": "center", "Cash": "right", "IRA": "center",
               "LLC": "center", "Decision": "center"}
@@ -250,20 +273,23 @@ def _decisions_table(c, rows):
             chg_col = c["pos"] if chgv > 0 else c["neg"] if chgv < 0 else c["muted"]
             chg_td = (f"<td style='{base}text-align:right;font-weight:700;color:{chg_col};'>"
                       f"{chgv:+.1f}%</td>")
-        # 4mo ↓ = % down from the 4-month high; ≥20% = meaningful pullback (Quality Pullback zone).
+        # ↓ 4mo Hi = % DOWN from the 4-month high; ≥20% = meaningful pullback (Quality Pullback zone).
+        #   ↓ prefix = below the high (a dip); ↑ = at/above the high (no pullback).
         o4 = r.get("off4")
         if o4 is None:
             off4_td = f"<td style='{base}text-align:right;color:{c['muted']};'>—</td>"
         else:
             o4col, o4w = (c["pos"], "700") if o4 >= 20 else (c["text"], "400")
-            off4_td = f"<td style='{base}text-align:right;font-weight:{o4w};color:{o4col};'>{o4:.1f}%</td>"
-        # Off High = % down from the 52-week high; ≥20% = the quality-veto discount threshold.
+            o4a = "↓" if o4 >= 0 else "↑"
+            off4_td = f"<td style='{base}text-align:right;font-weight:{o4w};color:{o4col};'>{o4a}{abs(o4):.1f}%</td>"
+        # ↓ 52w Hi = % DOWN from the 52-week high; ≥20% = the quality-veto discount threshold.
         oh = r.get("offhigh")
         if oh is None:
             offhigh_td = f"<td style='{base}text-align:right;color:{c['muted']};'>—</td>"
         else:
             ohcol, ohw = (c["pos"], "700") if oh >= 20 else (c["text"], "400")
-            offhigh_td = f"<td style='{base}text-align:right;font-weight:{ohw};color:{ohcol};'>{oh:.1f}%</td>"
+            oha = "↓" if oh >= 0 else "↑"
+            offhigh_td = f"<td style='{base}text-align:right;font-weight:{ohw};color:{ohcol};'>{oha}{abs(oh):.1f}%</td>"
         # Strike ↓ = how far the strike sits BELOW current price (the cushion the lower strike gives).
         cu = r.get("cush")
         if cu is None:
@@ -478,23 +504,37 @@ def render(c: dict) -> None:
             f"{r['n_tradable']} GO · {r['n_blocked']} NO</span>") if r else ""
     st.markdown(f"#### 🎯 Ranked New CSP Decisions{_cnt}", unsafe_allow_html=True)
 
-    # Line 1 — INPUT: WatchList types (wide) + Min DTE + ▶ Run (all aligned via top labels).
-    lt, ldte, lrun = st.columns([4.7, 1.0, 1.1])
+    # Line 1 — INPUT: specific Stocks + WatchList types + Expiry date + ▶ Run (Trade-Builder-style:
+    # pick exact names and an exact expiry; leave Stocks empty to scan whole buckets).
+    lt, lstk, lexp, lrun = st.columns([2.1, 2.3, 1.4, 1.1], vertical_alignment="bottom")
     with lt:
         all_types = csp_scanner.watchlist_types()
         dflt = [t for t in csp_scanner._DEFAULT_TYPES if t in all_types] or all_types
-        picks = st.multiselect("WatchList types", all_types, default=dflt, key="dd_types",
-                               placeholder="types to scan")
-    with ldte:
-        min_dte = st.number_input("Min DTE", 1, 90, 23, step=1, key="dd_min_dte",
-                                  help="Price the first weekly expiry ≥ this many days out. "
-                                       "Takes effect on ▶ Run.")
+        picks = st.multiselect("Stock type", all_types, default=dflt, key="dd_types",
+                               placeholder="types to scan",
+                               help="Which WatchList buckets to scan — also filters the Stocks "
+                                    "list at right to those types.")
+    with lstk:
+        sym_pool = csp_scanner.watchlist_symbols(picks or None)
+        sel_stocks = st.multiselect("Stocks", sym_pool, key="dd_stocks", placeholder="all in types",
+                                    help="Narrow the run to these specific names (from the chosen "
+                                         "types). Leave empty to scan the whole buckets.")
+    with lexp:
+        exp_pairs = _radar_expiries(8)
+        exp_isos = [i for i, _ in exp_pairs]
+        exp_lbl = dict(exp_pairs)
+        _def_i = next((k for k, (i, _) in enumerate(exp_pairs)
+                       if (date.fromisoformat(i) - date.today()).days >= 21), 0)
+        sel_exp = st.selectbox("Expiry", exp_isos, index=_def_i,
+                               format_func=lambda x: exp_lbl.get(x, x), key="dd_exp",
+                               help="Price this exact weekly expiry (holiday-adjusted). "
+                                    "Takes effect on ▶ Run.")
     with lrun:
         st.markdown("<div style='font-size:0.875rem;margin-bottom:0.25rem'>&nbsp;</div>",
                     unsafe_allow_html=True)
         run_click = st.button("▶ Run", type="primary", use_container_width=True, key="dd_run",
-                              help="Price the selected WatchList buckets at your Min DTE expiry "
-                                   "— the daily CSP run.")
+                              help="Price the selected names (or WatchList buckets) at the chosen "
+                                   "expiry — the daily CSP run.")
 
     # Line 2 — RESULT FILTERS (one row, only once a run exists).
     if r is not None and r["rows"]:
@@ -524,12 +564,13 @@ def render(c: dict) -> None:
                         help="Hide names with earnings on/before the expiry (the earnings veto).")
 
     if run_click:
-        run_inp = csp_scanner.default_hunt_inputs(types=picks or None, min_dte=int(min_dte))
+        run_inp = csp_scanner.default_hunt_inputs(types=picks or None,
+                                                  stocks=sel_stocks or None, exp_iso=sel_exp)
         if run_inp:
             csp_scanner.run_hunt(run_inp, c=c)       # results stream in live during the scan
             st.rerun()
         else:
-            st.error("Couldn't build the run — the WatchList looks empty.")
+            st.error("Couldn't build the run — pick at least one Stock or WatchList type.")
 
     if r is None:
         st.info("Hit **▶ Run** to price your WatchList and rank the CSP decisions. "

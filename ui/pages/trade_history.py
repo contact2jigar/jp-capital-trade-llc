@@ -335,11 +335,25 @@ def _fid_key(leg: dict):
 
 
 def _outcome(leg: dict, f: dict | None, c: dict) -> tuple[str, str]:
-    """(label, color) for the OUTCOME cell — the 'did I lose the stock?' answer."""
-    if f is None:
-        return ("✗ no match", c["muted"])
-    kind = f.get("kind", "open")
+    """(label, color) for the OUTCOME cell — the 'did I lose the stock?' answer. With a Fidelity
+    match it uses the real fill; otherwise it falls back to the TradeLog 'Status' column so the
+    base view still shows Assigned / Called away / Expired on every row."""
     is_call = "CALL" in leg["typ"] or "LEAP" in leg["typ"]
+    assign_col = c.get("gold", c["accent"]) if is_call else c.get("warn", c["text"])
+    if f is None:
+        st = str(leg.get("status", "")).strip().upper()
+        if st.startswith("ASSI"):                        # sheet 'Assinged' → shares changed hands
+            return ("Called away" if is_call else "Assigned", assign_col)
+        if st.startswith("CALL"):                        # sheet literally 'Called'
+            return ("Called away", c.get("gold", c["accent"]))
+        if "EXPIR" in st:
+            return ("Expired · kept", c["pos"])
+        if st in ("CLOSED", "BOUGHT", "ROLLED"):
+            return ("Bought back", c["muted"])
+        if st in ("OPEN", ""):
+            return ("Open", c["muted"])
+        return (st.title(), c["muted"])
+    kind = f.get("kind", "open")
     if kind == "expired":
         return ("Expired · kept", c["pos"])          # kept the stock, premium clean
     if kind == "assigned":
@@ -616,6 +630,8 @@ def _positions(c: dict, legs: list[dict], fid_on: bool) -> None:
         cols += [("DAYS", "right", 1), ("PREM", "right", 1), ("OUTCOME", "left", 1)]
     cols += [("PX @CLOSE", "right", 0), ("INIT PREM", "right", 0), ("RETURN", "right", 0),
              ("QTY", "right", 0), ("PROFIT LOSS", "right", 0)]
+    if not fid_on:
+        cols += [("OUTCOME", "left", 0)]                # Assigned / Called away / Expired (from Status)
     if fid_on:
         cols += [("UW @OPEN", "right", 0)]              # how far underwater (basis − px@open)
     cols += [("CASH RES", "right", 0)]
@@ -626,7 +642,7 @@ def _positions(c: dict, legs: list[dict], fid_on: bool) -> None:
         bands = [("CONTRACT", 5, 0), ("AT OPEN", 2, 0), ("DATES", 3, 0),
                  ("✦ FROM FIDELITY", 3, 1), ("RESULT", 7, 0)]
     else:
-        bands = [("CONTRACT", 4, 0), ("AT OPEN", 2, 0), ("DATES", 3, 0), ("RESULT", 6, 0)]
+        bands = [("CONTRACT", 4, 0), ("AT OPEN", 2, 0), ("DATES", 3, 0), ("RESULT", 7, 0)]
     band = "".join(
         f"<th colspan='{span}' style='position:sticky;top:0;z-index:3;"
         f"background:{gold if fb else c['raised']};color:{'#101820' if fb else c['muted']};"
@@ -688,10 +704,9 @@ def _positions(c: dict, legs: list[dict], fid_on: bool) -> None:
         if fid_on and basis and L.get("strike"):
             gap = L["strike"] - basis
             gcol = c["neg"] if gap < -0.01 else c["pos"] if gap > 0.01 else c.get("warn", c["text"])
-            gtxt = ("at basis" if abs(gap) < 0.01
-                    else (f"-${abs(gap):,.0f}" if gap < 0 else f"+${gap:,.0f}") + " vs basis")
-            strike_html += (f"<div style='font-size:9px;color:{gcol};font-weight:700;"
-                            f"margin-top:1px;'>{gtxt}</div>")
+            gtxt = ("±0" if abs(gap) < 0.01
+                    else (f"-${abs(gap):,.0f}" if gap < 0 else f"+${gap:,.0f}"))
+            strike_html += (f" <span style='font-size:9.5px;color:{gcol};font-weight:700;'>{gtxt}</span>")
         cells = [td(L["stock"], "left", c["text"], 800),
                  td(L["acct"], "left", c["muted"], 700),
                  td(pill, "left", c["text"], 700),
@@ -712,14 +727,16 @@ def _positions(c: dict, legs: list[dict], fid_on: bool) -> None:
                   td(f"{L['ret']:.1f}%", "right", c.get("warn", c["text"]), 800),
                   td(f"{int(L['qty'])}", "right", c["muted"], 600),
                   td(_money(L["pl"]), "right", c["pos"] if L["pl"] > 0 else c["neg"] if L["pl"] < 0 else c["muted"], 800)]
+        if not fid_on:
+            cells.append(td(out_lbl, "left", out_col, 800))
         if fid_on:
             # underwater at open: basis − stock price the day you wrote the call (per share)
             uw_html = "—"
             if basis and po:
                 uw = basis - po
                 if uw > 0.01:
-                    uw_html = (f"-${uw:,.0f}<div style='font-size:9px;color:{c['neg']};"
-                               f"font-weight:700;'>-{uw / basis * 100:.0f}%</div>")
+                    uw_html = (f"-${uw:,.0f} <span style='font-size:9.5px;color:{c['neg']};"
+                               f"font-weight:700;'>-{uw / basis * 100:.0f}%</span>")
                     cells.append(td(uw_html, "right", c["neg"], 800))
                 else:
                     cells.append(td("above", "right", c["pos"], 700))
@@ -739,6 +756,8 @@ def _positions(c: dict, legs: list[dict], fid_on: bool) -> None:
                 unsafe_allow_html=True)
     cap = ("Opt Typ: Call gold · Put green · LEAP orange.  STRIKE vs PX @OPEN → AWAY% is the "
            "OTM cushion the day you opened.  Grouped by expiry.  "
+           "<b>OUTCOME</b> = what happened (Assigned · Called away · Expired · kept) straight from the "
+           "TradeLog Status; the <b>CLOSE</b> date is when it happened.  "
            "🔵 Blue-highlighted rows = the option was ASSIGNED (put → you got the shares) or "
            "CALLED AWAY (call → shares left) — i.e. stock changed hands.")
     if fid_on:

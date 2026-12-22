@@ -106,6 +106,9 @@ def render(c: dict) -> None:
         if st.button("↻ Refresh", use_container_width=True,
                      help="Re-pull tracked positions from the sheet and re-match (keeps the loaded CSV)"):
             _tradelog.clear()
+            # Also drop the underlying gsheet cache (120s TTL) — otherwise the page
+            # wrapper clears but re-pulls the same stale sheet CSV and nothing changes.
+            gsheet._read_published_csv_cached.clear()
             st.rerun()
     if up is not None:
         fid = rc.parse_fidelity(up.getvalue())

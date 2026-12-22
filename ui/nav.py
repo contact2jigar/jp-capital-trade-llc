@@ -22,53 +22,63 @@ TOP: list[tuple[str, str]] = [
 #   Cockpit · Trade Log · Trade Radar · Day Predictor · Recovery · Projection ·
 #   Scope · BB Reversion · Price Wall · Seasonality
 SIDE_GROUPS: dict[str, list[tuple[str, str, str]]] = {
-    # Labels mirror the iPhone app EXACTLY; the 3rd tuple item is the (unchanged) route key.
-    # Cockpit stands alone at the TOP (no header), like the iPhone.
+    # ── TOP = iPhone hub structure, mirrored as grouped pages (iPhone has no hubs on web,
+    #    so each iPhone hub becomes a labeled group with its tabs as rows). Groups + order
+    #    match the iPhone sidebar: Cockpit · My Positions · Portfolio · JP Trade Builder ·
+    #    Monitor · Research · Reference. Web-only extras sit in their own groups at the BOTTOM.
+    #    Labels mirror the iPhone app; the 3rd tuple item is the (unchanged) route key. ──
     "": [
-        ("Cockpit", "🎛️", "Cockpit"),                     # was "Command Center"
+        ("Cockpit", "🎛️", "Cockpit"),
+        ("My Positions", "📒", "Trade Positions"),         # iPhone "My Positions" (was "Trade Log")
     ],
-    "STRATEGY": [                                          # iPhone "STRATEGY" group
-        ("Trade Log", "📒", "Trade Positions"),            # iPhone label; routes to Trade Positions
-        ("Trade Radar", "📡", "Decision Desk"),            # iPhone label; routes to Decision Desk
-        ("Day Predictor", "🔮", "Day Predictor"),
-        ("JP Trade Builder", "🛡️", "CSP Planner"),          # PUT barbell + covered-call picker — promoted up (Jigar Nov 17)
+    "PORTFOLIO": [                                          # iPhone Portfolio hub: Portfolio·Recovery·Income·Projection
+        ("Reconcile", "🔄", "Reconcile"),                  # daily first step — Jigar always runs it (web-only)
+        ("Recovery Portfolio", "⛰️", "Recovery Portfolio"),
+        ("Rollover Monitor", "🔁", "Rollover Monitor"),    # Rollover + Roth redeploy: entry → now → return
         ("Recovery Tool", "🛟", "Recovery Tool"),
-        ("DCA Recovery", "📉", "DCA Recovery"),             # underwater piles ranked by closeness to exit; DCA + aggressive CC
-        ("Recovery Portfolio", "⛰️", "Recovery Portfolio"), # Fidelity CSV → per-account value if every stock recovered to avg cost
-        ("Hedge Monitor", "⚖️", "Hedge Monitor"),           # JP Dual Hedge live values — when to close the CALL hedge
-        ("Reconcile", "🔄", "Reconcile"),                  # most-used → kept here (web-only)
-    ],
-    "RESEARCH": [                                          # iPhone "RESEARCH" group
-        ("Scope", "🔭", "Stock Scope"),                    # iPhone label; routes to Stock Scope
-        ("Trade History", "🕰️", "Trade History"),          # lookback: pick year/month → what you traded + underlying move
-        ("BB Reversion", "⤵️", "BB Reversion"),
-        ("Price Wall", "🏛️", "Price Wall Map"),            # iPhone label; routes to Price Wall Map
-        ("Seasonality", "📅", "Seasonality"),
-        ("Scoreboard", "🏁", "Scoreboard"),                # wheel vs SPY: WTD/MTD/since-Sep + weekly
-        ("Backtest", "⏮️", "Backtest"),                    # historical option chain (Alpaca) — backtest foundation
-    ],
-    # ── below here = web-only (not on the iPhone app) ──
-    "PORTFOLIO": [
-        ("P/L", "📊", "P/L"),
-        ("Performance", "📈", "Performance"),
-        ("Allocation", "🧮", "Allocation"),
-    ],
-    "TOOLS": [
-        ("Income Planner", "💰", "Income Planner"),         # re-price whole open book @ chosen Δ/DTE → projected
-        ("CC Guard", "🩺", "CC Guard"),                     # this-week below-cost CCs at risk + roll ideas
+        ("DCA Recovery", "📉", "DCA Recovery"),             # recovery-family (web-only tab)
+        ("Income Planner", "💰", "Income Planner"),
         ("Projection", "🎯", "Projection"),
-        ("Assignment History", "📥", "Assignment History"), # recent PUT assignments → replay in TOS
-        ("LEAP Scanner", "🚀", "LEAP Scanner"),
-        ("Candidate Scanner", "🔎", "Candidate Scanner"),   # discovery → build the WatchList
-        ("Report", "📄", "Report"),
+    ],
+    "JP TRADE BUILDER": [                                   # iPhone JP Trade Builder hub: Trade Radar·Hedge Builder·Turbo·Price Wall
+        ("Trade Radar", "📡", "Decision Desk"),
+        ("JP Trade Builder", "🛡️", "CSP Planner"),         # Hedge Builder + Turbo tabs live inside this page
+        ("Price Wall", "🏛️", "Price Wall Map"),
+    ],
+    "MONITOR": [                                            # iPhone Monitor hub: Hedge Monitor · CC Guard
+        ("Hedge Monitor", "⚖️", "Hedge Monitor"),
+        ("CC Guard", "🩺", "CC Guard"),
+    ],
+    "RESEARCH": [                                           # iPhone Research hub + web-only research tools
+        ("Trade History", "🕰️", "Trade History"),
+        ("Assignment History", "📥", "Assignment History"), # recent PUT assignments → replay in TOS (web-only)
+        ("Scope", "🔭", "Stock Scope"),
+        ("BB Reversion", "⤵️", "BB Reversion"),
+        ("Scoreboard", "🏁", "Scoreboard"),
+        ("Seasonality", "📅", "Seasonality"),
+        ("Day Predictor", "🔮", "Day Predictor"),           # web-only
+        ("Net Impact", "🐋", "Net Impact"),                # web-only
+        ("Backtest", "⏮️", "Backtest"),                    # web-only
     ],
     "REFERENCE": [
-        ("JP Strategy", "🛡️", "JP Strategy"),           # v3 hedged wheel — 30Δ short + 10Δ hedge, no GTC
+        ("Wheel Rules", "📜", "Wheel Rules"),            # the 8 gates + drawdown lessons, one checklist
+        ("JP Strategy", "🛡️", "JP Strategy"),
         ("Framework 2.0", "🎯", "Framework 2.0"),
         ("Risk Gates", "🛡️", "Risk Gates"),
         ("Entry Setup", "📊", "Entry Setup"),
         ("3-Tier & Deployment", "🪜", "3-Tier & Deployment"),
         ("Financials", "💵", "Financials"),
+    ],
+    # ── web-only, below the iPhone-mirrored section ──
+    "ANALYTICS": [
+        ("P/L", "📊", "P/L"),
+        ("Performance", "📈", "Performance"),
+        ("Allocation", "🧮", "Allocation"),
+    ],
+    "MORE": [
+        ("LEAP Scanner", "🚀", "LEAP Scanner"),
+        ("Candidate Scanner", "🔎", "Candidate Scanner"),
+        ("Report", "📄", "Report"),
     ],
 }
 
@@ -88,6 +98,7 @@ ROUTES: dict[str, str] = {
     "Recovery Tool":     "ui.pages.recovery",
     "DCA Recovery":      "ui.pages.dca_recovery",
     "Recovery Portfolio": "ui.pages.recovery_portfolio",
+    "Rollover Monitor": "ui.pages.rollover_monitor",
     "Income Planner":    "ui.pages.income",
     "CSP Planner":       "ui.pages.csp_planner",
     "Assignment History": "ui.pages.assignment_history",
@@ -100,11 +111,13 @@ ROUTES: dict[str, str] = {
     "Price Wall Map":    "ui.pages.price_wall_map",
     "Seasonality":       "ui.pages.seasonality",
     "Scoreboard":        "ui.pages.scoreboard",
+    "Net Impact":        "ui.pages.net_impact",
     "Backtest":          "ui.pages.backtest",
     "Reconcile":         "ui.pages.reconcile",
     "Report":            "ui.pages.report",
     "Entry Setup":       "ui.pages.entry_setup",
     "Risk Gates":        "ui.pages.risk_gates",
+    "Wheel Rules":       "ui.pages.ref_wheel_rules",
     "JP Strategy":       "ui.pages.ref_jp_strategy",
     "Framework 2.0":     "ui.pages.ref_framework2",
     "3-Tier & Deployment": "ui.pages.ref_tier_deploy",

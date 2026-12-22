@@ -298,7 +298,10 @@ def score_ticker(ticker: str) -> FundResult:
         if qfin is None or qfin.empty:
             qfin = tk.quarterly_financials  # legacy alias
 
-        rev_row = _find_row(qfin, ["Total Revenue", "Revenue"])
+        # yfinance dropped "Total Revenue" from quarterly_income_stmt (~Dec 2026);
+        # the top line is now labeled "Operating Revenue". Without this fallback the
+        # revenue row goes unfound → rev_yoy None → Rev❌ on every name. (Dec 21)
+        rev_row = _find_row(qfin, ["Total Revenue", "Revenue", "Operating Revenue"])
         rev_latest, rev_prior, rev_o = _yoy_pair(rev_row)
         out.rev_yoy = _yoy_guarded(rev_latest, rev_prior)
 

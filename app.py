@@ -23,6 +23,10 @@ st.set_page_config(page_title="WheelEngine", page_icon=brand.write_favicon(),
                    layout="wide", initial_sidebar_state="expanded")
 
 from ui import nav                       # noqa: E402
+try:
+    importlib.reload(nav)                 # pick up nav.py edits (new pages/groups) without a restart
+except Exception:
+    pass
 from ui.sidebar import render_sidebar    # noqa: E402
 # render_topnav removed from the layout — sidebar is the single menu (iPhone-style)
 from ui.theme import apply_theme         # noqa: E402

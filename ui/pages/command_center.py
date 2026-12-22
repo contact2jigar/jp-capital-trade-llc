@@ -705,6 +705,114 @@ def _tl_html(vv, cols, c, light, max_h: int | None = 600) -> str:
             f"<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>")
 
 
+def _trade_log_pdf(base: "pd.DataFrame", filt_lbl: str) -> bytes:
+    """Open positions as a landscape PDF — one table PER EXPIRY (soonest first), each with its
+    DTE/open/contracts header and a Reserve · P/L footer row. Mirrors the on-screen Trade Positions."""
+    import datetime as _dt
+    from io import BytesIO
+    from reportlab.lib.pagesizes import letter, landscape
+    from reportlab.lib import colors as rc
+    from reportlab.lib.units import inch
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+
+    POS = rc.HexColor("#1a7f37"); NEG = rc.HexColor("#cf222e"); MUT = rc.HexColor("#6b7280")
+    INK = rc.HexColor("#111827"); HEADBG = rc.HexColor("#1f2937"); LINE = rc.HexColor("#d0d7de")
+    BAND = rc.HexColor("#f6f8fa")
+    styles = getSampleStyleSheet()
+    h1 = ParagraphStyle("h1", parent=styles["Title"], fontSize=17, textColor=INK, alignment=0, spaceAfter=1)
+    meta = ParagraphStyle("meta", parent=styles["Normal"], fontSize=8.5, textColor=MUT, spaceAfter=6)
+    gsty = ParagraphStyle("grp", parent=styles["Normal"], fontSize=10.5, textColor=HEADBG,
+                          fontName="Helvetica-Bold", spaceBefore=11, spaceAfter=3)
+
+    # Columns to print (on-screen order, only those present)
+    want = ["Stock", "Account", "Status", "Opt Typ", "Close Date", "Open Date", "Exp Date", "Earnings",
+            "Current Price", "Strike Price", "Init Prem", "Return", "Qty", "Profit Loss", "Cash Reserve"]
+    cols = [x for x in want if x in base.columns]
+    widths_map = {"Stock": 0.62, "Account": 0.55, "Status": 0.5, "Opt Typ": 0.55, "Close Date": 0.68,
+                  "Open Date": 0.68, "Exp Date": 0.68, "Earnings": 0.68, "Current Price": 0.72,
+                  "Strike Price": 0.7, "Init Prem": 0.62, "Return": 0.6, "Qty": 0.42,
+                  "Profit Loss": 0.74, "Cash Reserve": 0.8}
+    ci = {col: i for i, col in enumerate(cols)}
+
+    def fmt(col, v):
+        if col in _F2SET:
+            return _f2(v)
+        if col == "Qty":
+            return _f0(v)
+        if col in ("Profit Loss", "Cash Reserve"):
+            n = _n(v)
+            return f"{n:,.0f}" if n is not None else (str(v).strip() if str(v).strip() else "—")
+        s = str(v).strip()
+        return s if s and s.lower() != "nan" else "—"
+
+    story = []
+    story.append(Paragraph("Trade Positions — Open", h1))
+    story.append(Paragraph(f"{_dt.datetime.now():%Y-%m-%d} &nbsp;·&nbsp; {filt_lbl} &nbsp;·&nbsp; "
+                           f"grouped by expiry · Reserve &amp; P/L subtotal per expiry", meta))
+
+    base = base.copy()
+    base["_exp"] = pd.to_datetime(base["Exp Date"], errors="coerce")
+    today = pd.Timestamp(_dt.date.today()).normalize()
+    groups = [(g["_exp"].min(), exp, g) for exp, g in base.groupby("Exp Date", dropna=False)]
+    groups.sort(key=lambda x: (pd.isna(x[0]), x[0]))
+
+    for order, exp, g in groups:
+        g = g.assign(_s=g["Stock"].astype(str).str.upper()).sort_values("_s")
+        reserve = g["Cash Reserve"].map(lambda x: _n(x) or 0).sum() if "Cash Reserve" in g else 0.0
+        pl = g["Profit Loss"].map(lambda x: _n(x) or 0).sum() if "Profit Loss" in g else 0.0
+        contracts = int(g["Qty"].map(lambda x: _n(x) or 0).sum()) if "Qty" in g else len(g)
+        if pd.notna(order):
+            dte = (order.normalize() - today).days
+            dte_lbl = f"{dte} DTE" if dte > 0 else ("today" if dte == 0 else "expired")
+            exp_lbl = order.strftime("%b %-d, %Y")
+        else:
+            exp_lbl, dte_lbl = (str(exp) or "No expiry"), "—"
+        story.append(Paragraph(f"{exp_lbl} &nbsp;·&nbsp; {dte_lbl} · {len(g)} open · {contracts} contracts", gsty))
+
+        data = [cols]; cmds = []
+        for _, row in g.iterrows():
+            data.append([fmt(col, row.get(col, "")) for col in cols])
+            ri = len(data) - 1
+            if "Profit Loss" in ci:
+                cmds.append(("TEXTCOLOR", (ci["Profit Loss"], ri), (ci["Profit Loss"], ri),
+                             POS if (_n(row.get("Profit Loss")) or 0) >= 0 else NEG))
+            if "Return" in ci and (_n(row.get("Return")) or 0) >= 50:
+                cmds.append(("TEXTCOLOR", (ci["Return"], ri), (ci["Return"], ri), POS))
+        # footer: Reserve + P/L subtotal
+        foot = ["" for _ in cols]
+        if "Stock" in ci:
+            foot[ci["Stock"]] = "TOTAL"
+        if "Qty" in ci:
+            foot[ci["Qty"]] = f"{contracts}"
+        if "Cash Reserve" in ci:
+            foot[ci["Cash Reserve"]] = f"${reserve:,.0f}"
+        if "Profit Loss" in ci:
+            foot[ci["Profit Loss"]] = f"{'+' if pl >= 0 else '−'}${abs(pl):,.0f}"
+        data.append(foot)
+        fr = len(data) - 1
+        cmds += [("FONTNAME", (0, fr), (-1, fr), "Helvetica-Bold"), ("BACKGROUND", (0, fr), (-1, fr), BAND)]
+        if "Profit Loss" in ci:
+            cmds.append(("TEXTCOLOR", (ci["Profit Loss"], fr), (ci["Profit Loss"], fr), POS if pl >= 0 else NEG))
+
+        base_style = [("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("BACKGROUND", (0, 0), (-1, 0), HEADBG),
+                      ("TEXTCOLOR", (0, 0), (-1, 0), rc.white), ("FONTSIZE", (0, 0), (-1, -1), 7),
+                      ("GRID", (0, 0), (-1, -1), 0.4, LINE), ("ALIGN", (0, 0), (-1, -1), "RIGHT"),
+                      ("ALIGN", (0, 0), (min(ci.get("Opt Typ", 3), 3), -1), "LEFT"),
+                      ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 3),
+                      ("BOTTOMPADDING", (0, 0), (-1, -1), 3), ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                      ("RIGHTPADDING", (0, 0), (-1, -1), 4)]
+        t = Table(data, colWidths=[widths_map.get(col, 0.6) * inch for col in cols], repeatRows=1)
+        t.setStyle(TableStyle(base_style + cmds))
+        story.append(t)
+
+    buf = BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(letter), leftMargin=0.3 * inch, rightMargin=0.3 * inch,
+                            topMargin=0.4 * inch, bottomMargin=0.4 * inch, title="Trade Positions")
+    doc.build(story)
+    return buf.getvalue()
+
+
 def _trade_log(c: dict) -> None:
     df = _tradelog_full()
     if df.empty:
@@ -789,10 +897,20 @@ def _trade_log(c: dict) -> None:
             unsafe_allow_html=True)
 
     csv_df = base[[x for x in cols if x != "Logo"]]
-    b1, b2 = st.columns([3, 1])
+    b1, b2, b3 = st.columns([2, 1, 1])
     with b1:
         st.caption(f"**{len(base)}** positions · **{len(groups)}** expiries")
     with b2:
+        _filt = " · ".join(x for x in [None if acct == "All" else acct,
+                                       None if otf == "All" else otf,
+                                       None if mon == "All" else mon] if x) or "All positions"
+        try:
+            st.download_button("⬇ Download PDF", _trade_log_pdf(base, _filt),
+                               f"JP_Trade_Positions_{_dt.date.today():%Y-%m-%d}.pdf",
+                               "application/pdf", use_container_width=True, type="primary")
+        except Exception as e:
+            st.caption(f"PDF n/a: {e}")
+    with b3:
         st.download_button("Download CSV", csv_df.to_csv(index=False).encode(),
                            "trade_log.csv", "text/csv", use_container_width=True)
 

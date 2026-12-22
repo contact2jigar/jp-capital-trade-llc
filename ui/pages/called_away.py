@@ -16,6 +16,7 @@ from datetime import date, datetime, timedelta
 import streamlit as st
 
 from services import gsheet, option_chain
+from logic.market_calendar import market_expiry
 from ui.rules_card import rules_card
 from ui.pages.recovery import _cc_candidates as _roll_cands, _auto_pick   # ~Nwk candidates + Auto rule
 
@@ -50,7 +51,8 @@ def _money(v: float) -> str:
 
 def _this_friday() -> date:
     t = date.today()
-    return t + timedelta(days=(4 - t.weekday()) % 7)     # 0=Mon … 4=Fri
+    fri = t + timedelta(days=(4 - t.weekday()) % 7)      # 0=Mon … 4=Fri
+    return market_expiry(fri)                            # roll back off holidays (Christmas → Thu)
 
 
 @st.cache_data(ttl=120, show_spinner=False)

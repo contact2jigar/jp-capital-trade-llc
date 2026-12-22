@@ -541,6 +541,269 @@ def _money_card(r: dict, P: dict) -> str:
             f"<div class='ck-mgrid'>{cells}</div></div>")
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _bench_ytd() -> dict:
+    """{'SPY': pct, 'QQQ': pct} YTD % from the Performance tab's row0 summary cells
+    (e.g. 'SPY: +$19.82 (+2.91%)') — the SAME source the iPhone benchmark row uses
+    (BoardStore head('SPY:')), so the web YOU/SPY/QQQ line ties to the phone."""
+    try:
+        from services import gsheet as _gs
+        g = _gs.performance()
+    except Exception:
+        return {}
+    if g is None or getattr(g, "empty", True):
+        return {}
+    import re as _re
+    out: dict = {}
+    for cell in g.iloc[0].tolist():
+        s = str(cell).strip()
+        for key in ("SPY", "QQQ"):
+            if s.startswith(key + ":"):
+                m = _re.search(r"\(([-+]?\d+(?:\.\d+)?)\s*%?\)", s)
+                if m:
+                    out[key] = float(m.group(1))
+    return out
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _recovery_live_accounts() -> dict:
+    """{ACCT_UPPER: live current value} from the RecoveryPortfolio sheet tab, re-priced with LIVE
+    Robinhood quotes — Σ(shares × live price) + CASH + OPTIONS per account. Mirrors the iPhone
+    PortfolioCard's acctLive so the web grand total matches the phone (the phone is the source of
+    truth). Falls back to the sheet's own NowPx/NowVal when a live quote is missing or RH is dormant."""
+    try:
+        from services import rh as _rh, gsheet as _gs
+        g = _gs.recoveryportfolio()
+    except Exception:
+        return {}
+    if g is None or getattr(g, "empty", True):
+        return {}
+
+    def _f(x):
+        try:
+            return float(str(x).replace("$", "").replace(",", "").strip())
+        except (ValueError, TypeError):
+            return 0.0
+
+    rows, syms = [], set()
+    for _, row in g.iterrows():
+        acct = str(row[0]).strip().upper()
+        stock = str(row[1]).strip().upper() if len(row) > 1 else ""
+        if not acct or acct == "ACCOUNT":
+            continue
+        qty = _f(row[2]) if len(row) > 2 else 0.0
+        nowpx = _f(row[4]) if len(row) > 4 else 0.0
+        nowval = _f(row[5]) if len(row) > 5 else 0.0
+        rows.append((acct, stock, qty, nowpx, nowval))
+        if stock and stock not in ("STOCK", "CASH", "OPTIONS"):
+            syms.add(stock)
+    try:
+        quotes = _rh.extended_quotes(sorted(syms)) or {}
+    except Exception:
+        quotes = {}
+    out: dict = {}
+    for acct, stock, qty, nowpx, nowval in rows:
+        if stock in ("CASH", "OPTIONS"):          # cash + options legs carry their NowVal straight
+            out[acct] = out.get(acct, 0.0) + nowval
+        elif stock and stock != "STOCK":          # holdings: live price × shares, sheet NowPx fallback
+            live = (quotes.get(stock) or {}).get("price") or nowpx
+            out[acct] = out.get(acct, 0.0) + qty * live
+    return out
+
+
+def _portfolio_card(r: dict, ext: dict, P: dict) -> str:
+    """💼 PORTFOLIO — web port of the iPhone Cockpit hero. Current standing ($ · from Jan-1 · YTD)
+    over a BREAKDOWN (Total · Vault · Wheel · IRA · LLC · Rollover · Roth · Cash — each name + value,
+    proportion bar, detail with %/ATH/drawdown) and a Retire/Wheel/Cash ALLOCATION bar. Reuses the
+    sheet's computed THIS YEAR block (park-stripped, same as _ytd_card) + the Money card's vault/cash,
+    so it never drifts from them. Returns '' until the THIS YEAR block has loaded."""
+    ext = ext or {}
+    blk = {d["label"]: dict(d) for d in (ext.get("this_year") or []) if d.get("label")}
+    park = ext.get("park_llc") or 0.0
+    for _lbl in ("LLC", "Wheel Total", "Grand Total"):     # strip the parked LEAP/TOD (park-neutral)
+        d = blk.get(_lbl)
+        if d:
+            if d.get("start") is not None:
+                d["start"] -= park
+            if d.get("now") is not None:
+                d["now"] -= park
+
+    def now_of(lbl):
+        d = blk.get(lbl)
+        return (d.get("now") or 0) if d else 0
+
+    # Account values: LIVE-priced from the RecoveryPortfolio sheet tab + RH quotes (same as the iPhone,
+    # the source of truth) so the web grand total matches the phone; fall back to the sheet's THIS YEAR
+    # block only when the live read is empty (RH dormant / tab not pasted yet).
+    liveacct = _recovery_live_accounts()
+
+    def _acct(key_live, lbl_blk):
+        v = liveacct.get(key_live)
+        return v if (v and v > 0) else now_of(lbl_blk)
+
+    ira_now = _acct("IRA", "IRA")
+    llc_now = _acct("LLC", "LLC")
+    roll = _acct("ROLLOVER IRA", "Rollover")
+    roth = _acct("ROTH IRA", "Roth")
+    individual = liveacct.get("INDIVIDUAL-TOD") or 0
+    grand_now = ira_now + llc_now + roll + roth + individual
+    if grand_now <= 0:                       # live read empty → fall back to the sheet's Grand Total
+        grand_now = now_of("Grand Total")
+    if grand_now <= 0:
+        return ""
+    grand_start = (blk.get("Grand Total") or {}).get("start") or ext.get("ytd_start_total") or 0
+    grand_gain = grand_now - grand_start
+    ytd_pct = (grand_gain / grand_start * 100) if grand_start else 0
+    # Grand-portfolio ATH: the "Grand ATH" config cell if present, else the same $2,286,000 seed the
+    # iPhone BoardStore uses — so the Total row shows ATH + drawdown identically on both surfaces.
+    grand_ath = ext.get("grand_ath") or 2_286_000
+    dd_pct = ((grand_now - grand_ath) / grand_ath * 100) if grand_ath else None
+
+    vault = (r["ira"].get("vault") or 0) + (r["llc"].get("vault") or 0)
+    wheel = (r["ira"].get("wcap") or 0) + (r["llc"].get("wcap") or 0)      # wheel trading capital
+    dep = (r["ira"].get("dep") or 0) + (r["llc"].get("dep") or 0)
+    cc = (r["ira"].get("cc") or 0) + (r["llc"].get("cc") or 0)
+    csp = (r["ira"].get("csp") or 0) + (r["llc"].get("csp") or 0)
+    cash = (r["ira"].get("cih") or 0) + (r["llc"].get("cih") or 0)
+    ira_ath, llc_ath = r["ira"].get("ath") or 0, r["llc"].get("ath") or 0
+    ath_tot = ira_ath + llc_ath
+
+    def pct(v):
+        return round(v / grand_now * 100) if grand_now else 0
+
+    def fr(v):
+        return min(v / grand_now, 1) if grand_now else 0
+
+    def row(name, ncol, val, barcol, detail, ytd=None):
+        # Per-account YTD % hugs the RIGHT of the detail line, under the $ value — parity with the
+        # iPhone PortfolioCard. Green/red, nil when the account has no YTD-Start config cell. (Dec 22)
+        ytd_html = ""
+        if ytd is not None:
+            yc = P["green"] if ytd >= 0 else red
+            ytd_html = (f"<span style='color:{yc};font-weight:700;font-size:10.5px;"
+                        f"font-variant-numeric:tabular-nums;white-space:nowrap;margin-left:8px'>"
+                        f"{'+' if ytd >= 0 else ''}{ytd:.1f}% YTD</span>")
+        return (f"<div style='margin-bottom:10px'>"
+                f"<div style='display:flex;justify-content:space-between;align-items:baseline;gap:8px'>"
+                f"<span style='color:{ncol};font-weight:600;font-size:13px;white-space:nowrap'>{name}</span>"
+                f"<span style='color:{P['ink']};font-weight:600;font-size:13px;"
+                f"font-variant-numeric:tabular-nums'>{_m(val)}</span></div>"
+                f"<div style='height:7px;background:{P['track']};border-radius:4px;margin:4px 0 3px;"
+                f"overflow:hidden'><div style='height:100%;width:{fr(val)*100:.1f}%;background:{barcol};"
+                f"border-radius:4px'></div></div>"
+                f"<div style='display:flex;justify-content:space-between;align-items:baseline;gap:8px'>"
+                f"<span style='font-size:10px;color:{P['mut']};white-space:nowrap;overflow:hidden;"
+                f"text-overflow:ellipsis'>{detail}</span>{ytd_html}</div></div>")
+
+    red = P["red"]
+    tot_detail = (f"👑 ATH {_m(grand_ath)} · <span style='color:{red}'>{dd_pct:.1f}% from peak</span>"
+                  if dd_pct is not None else "whole portfolio")
+    vp = round(vault / ath_tot * 100) if ath_tot else 0
+    dep_p = round(dep / wheel * 100) if wheel else 0
+    cc_p = round(cc / wheel * 100) if wheel else 0
+    csp_p = round(csp / wheel * 100) if wheel else 0
+    cash_p = round(cash / wheel * 100) if wheel else 0
+
+    def acct_detail(v, ath):
+        if ath > 0:
+            dd = (v - ath) / ath * 100
+            return f"{pct(v)}% · 👑 ATH {_m(ath)} · <span style='color:{red}'>{dd:.1f}%</span>"
+        return f"{pct(v)}%"
+
+    # Per-account YTD % = (live value − that account's Jan-1 config base) ÷ base — same source cells
+    # (YTD Start IRA/LLC/Rollover/Roth) the iPhone uses. nil when no base cell → no YTD shown.
+    def acct_ytd(now, start):
+        return ((now - start) / start * 100) if (start and start > 0 and now > 0) else None
+
+    ytd_ira = acct_ytd(ira_now, ext.get("ytd_ira") or 0)
+    ytd_llc = acct_ytd(llc_now, ext.get("ytd_llc") or 0)
+    ytd_roll = acct_ytd(roll, ext.get("ytd_rollover") or 0)
+    ytd_roth = acct_ytd(roth, ext.get("ytd_roth") or 0)
+
+    sky, slate = P.get("blue"), P.get("steel", P["mut"])
+    rows = [
+        row("Total", P["ink"], grand_now, P.get("steel", P["mut"]), tot_detail),
+        row("🏦 Vault", P["gold"], vault, P["gold"], f"{vp}% of ATH · reserve"),
+        row("🛞 Wheel", P["orange"], wheel, P["orange"],
+            f"{dep_p}% deployed · CC {cc_p}% / CSP {csp_p}% / Cash {cash_p}%"),
+        row("IRA", P["blue"], ira_now, P["blue"], acct_detail(ira_now, ira_ath), ytd_ira),
+        row("LLC", P["purple"], llc_now, P["purple"], acct_detail(llc_now, llc_ath), ytd_llc),
+    ]
+    if roll > 0:
+        rows.append(row("Rollover", sky, roll, sky, f"{pct(roll)}% · retirement", ytd_roll))
+    if roth > 0:
+        rows.append(row("Roth", slate, roth, slate, f"{pct(roth)}% · retirement", ytd_roth))
+    if individual > 0:
+        rows.append(row("Individual", P.get("teal", P["green"]), individual,
+                        P.get("teal", P["green"]), f"{pct(individual)}% · taxable"))
+    rows.append(row("Cash", P["green"], cash, P["green"], f"{pct(cash)}% · dry powder"))
+
+    # ── allocation bar: Retire · Wheel · Cash ──
+    segs = [("Retire", roll + roth, P["blue"]), ("Wheel", wheel, P.get("steel", P["mut"])),
+            ("Cash", vault, P["green"])]
+    tot3 = sum(sv for _, sv, _ in segs) or 1
+    seg_html = "".join(
+        f"<div style='flex:{sv/tot3:.4f};background:{col};display:flex;align-items:center;"
+        f"justify-content:center;color:#fff;font-size:12px;font-weight:700;padding:5px 2px;"
+        f"white-space:nowrap;overflow:hidden'>{nm} {round(sv/tot3*100)}%</div>"
+        for nm, sv, col in segs)
+
+    gcol = P["green"] if grand_gain >= 0 else red
+    head = (f"<div style='display:flex;justify-content:space-between;align-items:flex-start;gap:10px'>"
+            f"<div><div style='font-size:24px;font-weight:800;color:{P['ink']};"
+            f"font-variant-numeric:tabular-nums'>{_m(grand_now)}</div>"
+            f"<div style='font-size:10.5px;color:{P['mut']}'>from {_m(grand_start)} · Jan 1</div></div>"
+            f"<div style='text-align:right'><div style='font-size:16px;font-weight:800;color:{gcol}'>"
+            f"{'+' if ytd_pct >= 0 else ''}{ytd_pct:.2f}%</div>"
+            f"<div style='font-size:10.5px;font-weight:700;color:{gcol}'>"
+            f"{'+' if grand_gain >= 0 else ''}{_m(grand_gain)} YTD</div></div></div>")
+
+    # ── benchmark row: YOU vs SPY vs QQQ + lead over SPY (parity with the iPhone card) ──
+    bench = _bench_ytd()
+    bench_html = ""
+    if bench.get("SPY") is not None and bench.get("QQQ") is not None:
+        sp, qq = bench["SPY"], bench["QQQ"]
+        lead = ytd_pct - sp
+
+        lcol = P["green"] if lead >= 0 else red
+        grn = P["green"]
+        tilebg = P.get("raised", P.get("panel", P["track"]))
+
+        def _bcard(lbl, valcol, accent, vtext):           # one compact benchmark tile
+            return (f"<div style='flex:1;background:{tilebg};border:1px solid {accent};"
+                    f"border-radius:9px;padding:7px 8px;text-align:center'>"
+                    f"<div style='font-size:9px;font-weight:700;letter-spacing:.06em;color:{P['mut']};"
+                    f"text-transform:uppercase'>{lbl}</div>"
+                    f"<div style='font-size:16px;font-weight:800;color:{valcol};margin-top:2px;"
+                    f"font-variant-numeric:tabular-nums'>{vtext}</div></div>")
+
+        # "You" is dropped — the big YTD % on the first line already is You; its tile now shows vs SPY.
+        lead_txt = f"{'▲' if lead >= 0 else '▼'}{abs(lead):.1f} pts"
+        sp_txt = f"{'+' if sp >= 0 else '-'}{abs(sp):.1f}%"
+        qq_txt = f"{'+' if qq >= 0 else '-'}{abs(qq):.1f}%"
+        bench_html = (
+            f"<div style='margin-top:11px;padding-top:11px;border-top:1px solid {P['line']}'>"
+            f"<div style='font-size:10px;font-weight:700;letter-spacing:.05em;color:{P['mut']};"
+            f"text-transform:uppercase;margin-bottom:8px'>YTD vs benchmarks</div>"
+            f"<div style='display:flex;gap:8px'>"
+            f"{_bcard('vs SPY', lcol, grn if lead >= 0 else red, lead_txt)}"
+            f"{_bcard('SPY', P['ink'] if sp >= 0 else red, P['line'], sp_txt)}"
+            f"{_bcard('QQQ', P['ink'] if qq >= 0 else red, P['line'], qq_txt)}"
+            f"</div></div>")
+
+    sub = f"current standing · from Jan-1 · breakdown by Vault / Wheel / account"
+    return (f"<div class='ck-card ck-bcard'>{_btag('💼 PORTFOLIO', sub, P)}"
+            f"<div style='padding:4px 2px 2px'>{head}{bench_html}</div>"
+            f"<div style='border-top:1px solid {P['line']};margin:10px 0 10px'></div>"
+            f"<div style='font-size:10px;font-weight:700;letter-spacing:.05em;color:{P['mut']};"
+            f"text-transform:uppercase;margin-bottom:8px'>Breakdown</div>"
+            f"{''.join(rows)}"
+            f"<div style='border-top:1px solid {P['line']};margin:4px 0 10px'></div>"
+            f"<div style='font-size:10px;font-weight:700;letter-spacing:.05em;color:{P['mut']};"
+            f"text-transform:uppercase;margin-bottom:8px'>Allocation</div>"
+            f"<div style='display:flex;border-radius:7px;overflow:hidden;height:28px'>{seg_html}</div></div>")
+
+
 def _perf_ytd(mdf, year: int) -> dict:
     """Per-account (Jan start, latest-month end) for `year` from the Performance tab — the
     SAME point-to-point basis as the Performance grid's Total column, so the THIS YEAR card
@@ -735,72 +998,99 @@ def _premium_pivot_html(c: dict, roll, open_set) -> str:
 
 
 def _premium_collection_card(c: dict, tdf) -> str:
-    """📅 PREMIUM COLLECTION — premium BOOKED (open-date pivot) next to premium REALIZED
-    (close-date pivot), side by side, one row per month. Replaces the deep drill: the two
-    columns let you compare what was sold vs what settled each month. '' when empty."""
+    """📅 PREMIUM COLLECTION — IRA / LLC / TOT premium split per month, BOOKED (open date) next to
+    REALIZED (close date), with a bold year-subtotal row at each year boundary and a grand total.
+    Mirrors the iPhone PremiumCollectionCard dual view (same Profit Loss column; drops CASH/VAULT
+    and bought-LEAP debits via pl_rollup). '' when empty."""
     try:
         ro = engine.pl_rollup(tdf, "Open Date")
         rc = engine.pl_rollup(tdf, "Close Date")
     except Exception:
         return ""
-    mo_t, mc_t = engine.monthly_totals(ro), engine.monthly_totals(rc)
-    if (mo_t is None or mo_t.empty) and (mc_t is None or mc_t.empty):
-        return ""
 
-    def idx(mt):
+    def split_idx(roll):
         m = {}
-        if mt is not None and not mt.empty:
-            for _, r in mt.iterrows():
-                m[(int(r["Year"]), str(r["Month"]))] = (float(r["P/L"]), int(r["Trades"]))
+        if roll is not None and not roll.empty:
+            d = roll.copy()
+            d["_a"] = d["Account"].astype(str).str.upper().str.strip()
+            for (y, mo), g in d.groupby(["Year", "Month"]):
+                m[(int(y), str(mo))] = dict(
+                    ira=float(g[g["_a"] == "IRA"]["P/L"].sum()),
+                    llc=float(g[g["_a"] == "LLC"]["P/L"].sum()),
+                    tot=float(g["P/L"].sum()), n=int(len(g)))
         return m
-    O, C = idx(mo_t), idx(mc_t)
+    O, C = split_idx(ro), split_idx(rc)
+    if not O and not C:
+        return ""
     mnum = {mm: i for i, mm in enumerate(_MONTHS, 1)}
     keys = sorted(set(O) | set(C), key=lambda k: (k[0], mnum.get(k[1], 0)), reverse=True)
 
-    def money_cell(entry):
-        if entry is None:
-            return (f"<td class='pc-n' style='color:{c['muted']}'>—</td>"
-                    f"<td class='pc-t'></td>")
-        pl, n = entry
-        col = c["pos"] if pl >= 0 else c["neg"]
-        return (f"<td class='pc-n' style='color:{col}'>{pl:,.0f}</td>"
-                f"<td class='pc-t'>{n}</td>")
+    pos, neg, mut = c["pos"], c["neg"], c["muted"]
 
-    rows_html, to, tc = [], 0.0, 0.0
-    for k in keys:
+    def num(v, strong=False):
+        col = pos if v >= 0 else neg
+        w = ";font-weight:800" if strong else ""
+        return f"<td class='pc-n' style='color:{col}{w}'>{v:,.0f}</td>"
+
+    def triple(e, strong=False):
+        if e is None:
+            return (f"<td class='pc-n' style='color:{mut}'>—</td>" * 3)
+        return num(e["ira"], strong) + num(e["llc"], strong) + num(e["tot"], strong)
+
+    def ysum(src, year):
+        s = dict(ira=0.0, llc=0.0, tot=0.0)
+        for k, e in src.items():
+            if k[0] == year:
+                for f_ in ("ira", "llc", "tot"):
+                    s[f_] += e[f_]
+        return s
+
+    rows_html = []
+    gO = dict(ira=0.0, llc=0.0, tot=0.0); gC = dict(ira=0.0, llc=0.0, tot=0.0)
+    for i, k in enumerate(keys):
         o, cc_ = O.get(k), C.get(k)
-        to += (o[0] if o else 0); tc += (cc_[0] if cc_ else 0)
-        label = f"{k[1]} {k[0]}"
-        rows_html.append(
-            f"<tr><td class='pc-m'>{label}</td>{money_cell(o)}{money_cell(cc_)}</tr>")
-    tcol_o = c["pos"] if to >= 0 else c["neg"]
-    tcol_c = c["pos"] if tc >= 0 else c["neg"]
-    total = (f"<tr class='pc-tot'><td class='pc-m'>Total</td>"
-             f"<td class='pc-n' style='color:{tcol_o}'>{to:,.0f}</td><td class='pc-t'></td>"
-             f"<td class='pc-n' style='color:{tcol_c}'>{tc:,.0f}</td><td class='pc-t'></td></tr>")
+        for e, g in ((o, gO), (cc_, gC)):
+            if e:
+                for f_ in ("ira", "llc", "tot"):
+                    g[f_] += e[f_]
+        rows_html.append(f"<tr><td class='pc-m'>{k[1]} {k[0]}</td>{triple(o)}{triple(cc_)}</tr>")
+        if i == len(keys) - 1 or keys[i + 1][0] != k[0]:                 # year boundary
+            yo, yc = ysum(O, k[0]), ysum(C, k[0])
+            rows_html.append(f"<tr class='pc-yr'><td class='pc-m'>{k[0]}</td>"
+                             f"{triple(yo, True)}{triple(yc, True)}</tr>")
 
-    th = (f"position:sticky;top:0;z-index:2;background:{c['raised']};color:{c['muted']};"
+    total = (f"<tr class='pc-tot'><td class='pc-m'>Total</td>"
+             f"{triple(gO, True)}{triple(gC, True)}</tr>")
+
+    th = (f"position:sticky;top:0;z-index:2;background:{c['raised']};color:{mut};"
           f"font-size:10px;letter-spacing:.04em;text-transform:uppercase;font-weight:800;"
-          f"padding:8px 12px;border-bottom:2px solid {c['border']};")
-    head_row = (f"<tr><th style='{th}text-align:left'>Month</th>"
-                f"<th style='{th}text-align:right' colspan='2'>Booked · open date</th>"
-                f"<th style='{th}text-align:right' colspan='2'>Realized · close date</th></tr>")
+          f"padding:7px 10px;border-bottom:2px solid {c['border']};")
+    sub = (f"background:{c['raised']};color:{mut};font-size:9px;letter-spacing:.03em;"
+           f"font-weight:800;padding:4px 10px;border-bottom:2px solid {c['border']};text-align:right")
+    grp_row = (f"<tr><th style='{th}text-align:left' rowspan='2'>Month</th>"
+               f"<th style='{th}text-align:right;border-left:1px solid {c['border']}' colspan='3'>Booked · open date</th>"
+               f"<th style='{th}text-align:right;border-left:1px solid {c['border']}' colspan='3'>Realized · close date</th></tr>")
+    sub_row = (f"<tr>"
+               f"<th style='{sub};border-left:1px solid {c['border']}'>IRA</th><th style='{sub}'>LLC</th><th style='{sub}'>TOT</th>"
+               f"<th style='{sub};border-left:1px solid {c['border']}'>IRA</th><th style='{sub}'>LLC</th><th style='{sub}'>TOT</th></tr>")
     css = f"""<style>
 .pc-tbl{{font-variant-numeric:tabular-nums;border:1px solid {c['border']};border-radius:12px;
-  overflow:hidden;width:100%;border-collapse:collapse;background:{c['panel']}}}
-.pc-tbl td{{padding:8px 12px;border-bottom:1px solid {c['border_soft']};font-size:13.5px}}
-.pc-m{{font-weight:700;color:{c['text']};white-space:nowrap}}
+  overflow:hidden;min-width:560px;border-collapse:collapse;background:{c['panel']}}}
+.pc-tbl td{{padding:7px 10px;border-bottom:1px solid {c['border_soft']};font-size:12.5px}}
+.pc-m{{font-weight:700;color:{c['text']};white-space:nowrap;position:sticky;left:0;background:{c['panel']};z-index:1}}
 .pc-n{{text-align:right;font-weight:700;font-variant-numeric:tabular-nums}}
-.pc-t{{text-align:right;color:{c['muted']};font-size:10.5px;width:38px}}
+.pc-n:nth-child(2),.pc-n:nth-child(5){{border-left:1px solid {c['border_soft']}}}
+.pc-tbl .pc-yr td{{background:{c['raised']};font-weight:800}}
+.pc-tbl .pc-yr .pc-m{{color:{c['text']};background:{c['raised']}}}
 .pc-tbl .pc-tot td{{border-top:2px solid {c['border']};border-bottom:0;background:{c['raised']};font-weight:800}}
-.pc-tbl .pc-tot .pc-m{{color:{c['text']}}}
+.pc-tbl .pc-tot .pc-m{{color:{c['text']};background:{c['raised']}}}
 </style>"""
     head = (f"<div style='display:flex;align-items:baseline;gap:10px;margin:14px 0 10px;flex-wrap:wrap'>"
             f"<span style='font-size:13px;font-weight:800;letter-spacing:.4px;text-transform:uppercase;"
             f"color:{c['text']}'>📅 Premium Collection</span>"
-            f"<span style='font-size:11px;color:{c['muted']}'>booked (open date) vs realized (close date) · by month · small # = trades</span></div>")
-    table = (f"{css}<div style='max-height:560px;overflow-y:auto;border-radius:12px'>"
-             f"<table class='pc-tbl'><thead>{head_row}</thead>"
+            f"<span style='font-size:11px;color:{c['muted']}'>IRA · LLC · TOT per month — booked (open date) vs realized (close date)</span></div>")
+    table = (f"{css}<div style='max-height:560px;overflow:auto;border-radius:12px'>"
+             f"<table class='pc-tbl'><thead>{grp_row}{sub_row}</thead>"
              f"<tbody>{''.join(rows_html)}{total}</tbody></table></div>")
     return head + table
 
@@ -829,10 +1119,10 @@ def _summary_grid(r: dict, P: dict) -> str:
     accts = [("IRA", r["ira"]), ("LLC", r["llc"]), ("Total", _total_acct(r["ira"], r["llc"]))]
     # (label, kind, key, base, is_key)  kind: dollar | ready (green $). All show $ + %.
     cols = [("Capital", "dollar", "wcap", "cap", False),
+            ("Cash in Hand", "dollar", "cih", "wcap", True),   # dry powder after vault — sits right after Capital (Dec 20)
             ("VIX Target", "dollar", "vtgt", "wcap", False),
             ("Deployed", "dollar", "dep", "wcap", False),
             ("Ready to Deploy", "ready", "rtd", "wcap", True),
-            ("Cash in Hand", "dollar", "cih", "wcap", True),
             ("CSP ITM", "dollar", "itm", "wcap", True),
             ("CSP", "dollar", "csp", "wcap", False),
             ("CC", "dollar", "cc", "wcap", False),
@@ -855,7 +1145,8 @@ def _summary_grid(r: dict, P: dict) -> str:
                           f"<span class='ck-rpct' style='color:{pcol}'>{pct:.1f}%</span></div>")
                 continue
             cls = "ck-wc ck-kcell" if isk else "ck-wc"
-            cells += (f"<div class='{cls}'><span class='ck-wca'>{_m(amt)}</span>"
+            astyle = " style='font-weight:800'" if key == "cih" else ""   # bold the after-vault cash
+            cells += (f"<div class='{cls}'><span class='ck-wca'{astyle}>{_m(amt)}</span>"
                       f"<span class='ck-wcp'>{pct:.1f}%</span></div>")
     T = _total_acct(r["ira"], r["llc"])
     _wc, _dep = (T.get("wcap") or 0), (T.get("dep") or 0)
@@ -1241,14 +1532,20 @@ def _price_moves_card(df, c: dict) -> str:
     if not syms:
         return ""
     from services import rh
-    quotes = rh.extended_quotes(tuple(syms)) or {}
-    rows = sorted(((s, quotes[s]) for s in syms if s in quotes), key=lambda z: z[0])
+    # QQQ / SPY pinned at the top as market benchmarks (even though they aren't positions)
+    bench_syms = [b for b in ("QQQ", "SPY") if b not in syms]
+    quotes = rh.extended_quotes(tuple(syms + bench_syms)) or {}
+    pos_rows = sorted(((s, quotes[s]) for s in syms if s in quotes), key=lambda z: z[0])
+    bench_rows = [(b, quotes[b]) for b in ("QQQ", "SPY") if b in bench_syms and b in quotes]
+    rows = bench_rows + pos_rows
     if not rows:
         return ""
 
-    from ui.pages.stock_scope import ticker_signals, signals_html
+    from ui.pages.stock_scope import ticker_signals, signals_html, candle_legend_html
     # adapt the cockpit palette (P: mut/green/red/ink/gold) → the keys signals_html expects
-    _sp = {"muted": P["mut"], "pos": P["green"], "neg": P["red"], "text": P["ink"], "gold": P["gold"]}
+    _sp = {"muted": P["mut"], "pos": P["green"], "neg": P["red"], "text": P["ink"], "gold": P["gold"],
+           "panel": P.get("panel", P.get("steel", "#1a1f2b")), "raised": P.get("steel", "#1a1f2b"),
+           "border": P["line"]}
 
     mono = 'font-family:"IBM Plex Mono",ui-monospace,monospace;'
     hd = f"font-size:9px;text-transform:uppercase;letter-spacing:.04em;color:{P['mut']};font-weight:700;padding:4px 8px;"
@@ -1260,31 +1557,42 @@ def _price_moves_card(df, c: dict) -> str:
     up = 0
     ext_any = False
     for i, (s, q) in enumerate(rows):
+        is_bench = i < len(bench_rows)
         price = q.get("price") or 0.0
         prev = q.get("prev") or 0.0
         dps = price - prev                                   # per-share $ change
         pct = (q.get("move") or 0.0) * 100
-        if dps >= 0:
+        if not is_bench and dps >= 0:                        # count only the user's names, not benchmarks
             up += 1
         ext_any = ext_any or bool(q.get("ext"))
         col = P["green"] if dps >= 0 else P["red"]
-        rowbg = f"background:{P['steel']}20;" if i % 2 else ""     # zebra stripe → trace a row across
-        body += (f"<tr style='border-top:1px solid {P['line']};{rowbg}'>"
-                 f"<td style='padding:6px 8px;'>{_chart_link(s, P)}</td>"
+        if is_bench:
+            rowbg = f"background:{P['blue']}14;"             # faint blue band → benchmark
+            name = (f"{_chart_link(s, P)}<span style='font-size:8px;color:{P['blue']};font-weight:800;"
+                    f"margin-left:5px;letter-spacing:.04em;'>BENCH</span>")
+        else:
+            rowbg = f"background:{P['steel']}20;" if i % 2 else ""   # zebra stripe → trace a row across
+            name = _chart_link(s, P)
+        bdr = f"border-top:2px solid {P['line']};" if i == len(bench_rows) else f"border-top:1px solid {P['line']};"
+        body += (f"<tr style='{bdr}{rowbg}'>"
+                 f"<td style='padding:6px 8px;'>{name}</td>"
                  f"<td style='padding:6px 8px;'>{signals_html(_sp, ticker_signals(s))}</td>"
                  f"<td style='{mono}text-align:right;padding:6px 8px;color:{P['mut']}'>{prev:,.2f}</td>"
                  f"<td style='{mono}text-align:right;padding:6px 8px;font-weight:700;color:{P['ink']}'>{price:,.2f}</td>"
                  f"<td style='{mono}text-align:right;padding:6px 8px;font-weight:800;color:{col}'>{pct:+.1f}%</td>"
                  f"<td style='{mono}text-align:right;padding:6px 8px;font-weight:800;color:{col}'>{dps:+.2f}</td></tr>")
-    down = len(rows) - up
-    sub = (f"{len(rows)} tickers · {up} up / {down} down"
+    npos = len(pos_rows)
+    down = npos - up
+    sub = (f"{npos} tickers · {up} up / {down} down"
+           + (" · +QQQ/SPY" if bench_rows else "")
            + (" · ext hrs" if ext_any else ""))
     hint = f"{up}▲ {down}▼"
     table = (f"<div style='overflow:auto;margin-top:6px'><table style='border-collapse:collapse;width:100%'>"
              f"{head}{body}</table></div>")
+    legend = candle_legend_html(_sp)
     tag = _btag('📈 PRICE MOVES', sub, P)
     return (f"<div class='ck-card ck-fcard' style='border-left:3px solid {P['blue']}'>"
-            f"{_collapsible(tag, table, hint)}</div>")
+            f"{_collapsible(tag, table + legend, hint)}</div>")
 
 
 def _assignment_card(df, c: dict, r: dict | None = None) -> str:
@@ -1445,6 +1753,151 @@ def _expiry_summary_card(df, name: str, c: dict) -> str:
     tbl = f"<div class='ck-exw'><div class='ck-ext'>{head}{body}{total}</div></div>"
     hint = f"{len(groups)} expiries · {_m(tpl)} P/L"
     return f"<div class='ck-card ck-fcard'>{_collapsible(tag, tbl, hint)}</div>"
+
+
+def _positions_by_expiry_card(df, c: dict) -> str:
+    """🗓️ POSITIONS BY EXPIRY — the COMBINED open wheel book across expiry dates (both accounts):
+    open short PUT/CALL only (LEAPs + held shares excluded), with Open P/L + Cash Reserved hero
+    tiles, a reserve-distribution bar (nearest expiry darkest), and a per-expiry drill to the legs.
+    Mirrors the iPhone ExpiryLadderCard. '' when there are no open short options."""
+    if df is None or getattr(df, "empty", True):
+        return ""
+    od = engine._openrows(df).copy()
+    need = ["Opt Typ", "Exp Date", "Profit Loss", "Cash Reserve", "Qty", "Stock", "Account"]
+    if od.empty or any(cn not in od.columns for cn in need):
+        return ""
+    opt = od["Opt Typ"].astype(str).str.upper().str.strip()
+    od = od[opt.isin(["PUT", "CALL"])]                               # short options only
+    inv = od.get("Invest Type", "").astype(str).str.upper()
+    od = od[~inv.str.contains("LEAP")]                               # drop LEAPs
+    if od.empty:
+        return ""
+    for raw, k in [("Profit Loss", "_pl"), ("Cash Reserve", "_res"), ("Qty", "_qty")]:
+        od[k] = od[raw].map(engine._money)
+    od["_cur"] = od["Current Price"].map(engine._money) if "Current Price" in od else 0.0
+    od["_stk"] = od["Strike Price"].map(engine._money) if "Strike Price" in od else 0.0
+    od["_exp"] = pd.to_datetime(od["Exp Date"], errors="coerce")
+    od["_acct"] = od["Account"].astype(str).str.upper().str.strip()
+    od["_sym"] = od["Stock"].astype(str).str.upper().str.strip()
+
+    buckets = []
+    for exp, sg in od.groupby("Exp Date", dropna=False):
+        legs = sg.sort_values(["_acct", "_res"], ascending=[True, False])
+        buckets.append(dict(order=sg["_exp"].min(), raw=str(exp), pl=sg["_pl"].sum(),
+                            res=sg["_res"].sum(), n=len(sg),
+                            tickers=list(dict.fromkeys(sg["_sym"])), legs=legs))
+    buckets.sort(key=lambda x: (pd.isna(x["order"]), x["order"]))
+
+    tot_pl = sum(b["pl"] for b in buckets)
+    tot_res = sum(b["res"] for b in buckets)
+    tot_n = sum(b["n"] for b in buckets)
+    this_yr = pd.Timestamp.now().year
+
+    def fmt(v):
+        return ("−$" if v < 0 else "$") + f"{abs(v):,.0f}"
+
+    def lbl(b):
+        if pd.isna(b["order"]):
+            return b["raw"]
+        return b["order"].strftime("%b %-d") if b["order"].year == this_yr else b["order"].strftime("%b %-d '%y")
+
+    pos_col = c["pos"]; neg_col = c["neg"]; blue = c.get("accent") or "#3b82f6"
+    gold = c.get("gold") or "#e3b23c"
+
+    # hero tiles
+    plc = pos_col if tot_pl >= 0 else neg_col
+    hero = (f"<div class='pe-hero'>"
+            f"<div class='pe-tile'><div class='pe-tl'>OPEN P/L</div>"
+            f"<div class='pe-tv' style='color:{plc}'>{('+' if tot_pl>=0 else '')}{fmt(tot_pl)}</div>"
+            f"<div class='pe-ts'>{tot_n} positions</div></div>"
+            f"<div class='pe-tile'><div class='pe-tl'>CASH RESERVED</div>"
+            f"<div class='pe-tv' style='color:{blue}'>{fmt(tot_res)}</div>"
+            f"<div class='pe-ts'>{len(buckets)} expiries</div></div></div>")
+
+    # reserve-distribution bar (nearest expiry darkest)
+    segs = ""
+    for i, b in enumerate(buckets):
+        frac = b["res"] / tot_res if tot_res else 0
+        op = 1.0 - (i / max(1, len(buckets))) * 0.62
+        segs += (f"<div style='flex:0 0 {frac*100:.3f}%;min-width:{3 if frac>0 else 0}px;"
+                 f"background:{blue};opacity:{op:.2f}'></div>")
+    bar = (f"<div class='pe-bar'>{segs}</div>"
+           f"<div class='pe-cap'>cash reserve spread — nearest expiry darkest</div>")
+
+    # per-expiry drill
+    def leg_row(p):
+        pl, res = p["_pl"], p["_res"]
+        ret = pl / res * 100 if res else 0
+        rc = pos_col if ret >= 0 else neg_col
+        ac = blue if p["_acct"] == "IRA" else c["gold"] if "gold" in c else c["text"]
+        price = f"${p['_cur']:,.2f}" if p["_cur"] else "—"
+        strike = f"${p['_stk']:,.2f}" if p["_stk"] else "—"
+        return (f"<div class='pe-leg'><div class='pe-lstk'>{p['_sym']}</div>"
+                f"<div class='pe-ln' style='color:{ac};font-weight:700'>{p['_acct']}</div>"
+                f"<div class='pe-ln' style='color:{pos_col if pl>=0 else neg_col};font-weight:700'>{fmt(pl)}</div>"
+                f"<div class='pe-ln'>{fmt(res)}</div>"
+                f"<div class='pe-ln' style='color:{rc};font-weight:700'>{ret:.1f}%</div>"
+                f"<div class='pe-ln'>{p['_qty']:.0f}</div>"
+                f"<div class='pe-ln'>{price}</div><div class='pe-ln'>{strike}</div></div>")
+
+    hdr = ("<div class='pe-leg pe-lhd'><div class='pe-lstk'>STOCK</div><div class='pe-ln'>ACCT</div>"
+           "<div class='pe-ln'>P/L</div><div class='pe-ln'>RESERVE</div><div class='pe-ln'>%RET</div>"
+           "<div class='pe-ln'>QTY</div><div class='pe-ln'>PRICE</div><div class='pe-ln'>STRIKE</div></div>")
+    sumhdr = ("<div class='pe-shd'><div class='pe-slbl'>EXPIRY · tap to drill</div>"
+              "<div class='pe-sn'>P/L</div><div class='pe-sn'>RESERVE</div>"
+              "<div class='pe-spct'>% RES</div></div>")
+    rows = ""
+    for b in buckets:
+        bplc = pos_col if b["pl"] >= 0 else neg_col
+        pct = b["res"] / tot_res * 100 if tot_res else 0
+        pcol = gold if pct >= 50 else c["muted"]
+        legs = "".join(leg_row(p) for _, p in b["legs"].iterrows())
+        rows += (f"<details class='pe-g'><summary class='pe-sum'>"
+                 f"<div class='pe-slbl'>{lbl(b)}</div>"
+                 f"<div class='pe-sn' style='color:{bplc};font-weight:700'>{('+' if b['pl']>=0 else '')}{fmt(b['pl'])}</div>"
+                 f"<div class='pe-sn' style='color:{blue};font-weight:700'>{fmt(b['res'])}</div>"
+                 f"<div class='pe-spct' style='color:{pcol};font-weight:700'>{pct:.0f}%</div></summary>"
+                 f"<div class='pe-tick'>{' · '.join(b['tickers'])}</div>"
+                 f"<div class='pe-scroll'>{hdr}{legs}</div></details>")
+    total = (f"<div class='pe-tot'><div class='pe-slbl'>TOTAL</div>"
+             f"<div class='pe-sn' style='color:{plc};font-weight:800'>{('+' if tot_pl>=0 else '')}{fmt(tot_pl)}</div>"
+             f"<div class='pe-sn' style='color:{blue};font-weight:800'>{fmt(tot_res)}</div>"
+             f"<div class='pe-spct' style='color:{c['text']};font-weight:800'>100%</div></div>")
+
+    css = f"""<style>
+.pe-wrap{{font-variant-numeric:tabular-nums}}
+.pe-hero{{display:flex;gap:9px;margin:10px 0}}
+.pe-tile{{flex:1;background:{c['raised']};border:1px solid {c['border']};border-radius:10px;padding:9px 12px}}
+.pe-tl{{font-size:9px;font-weight:900;letter-spacing:.05em;color:{c['muted']}}}
+.pe-tv{{font-size:19px;font-weight:950;margin-top:1px}}
+.pe-ts{{font-size:9.5px;font-weight:700;color:{c['muted']};margin-top:1px}}
+.pe-bar{{display:flex;gap:2px;height:12px;border:1px solid {c['border']};border-radius:6px;overflow:hidden;margin-top:4px}}
+.pe-cap{{font-size:9.5px;color:{c['muted']};margin:3px 0 8px}}
+.pe-g{{border-bottom:1px solid {c['border_soft']}}}
+.pe-sum{{display:flex;align-items:center;gap:6px;padding:8px 2px;cursor:pointer;list-style:none}}
+.pe-sum::-webkit-details-marker{{display:none}}
+.pe-sum::before{{content:'▸';color:{c['muted']};font-size:11px;transition:transform .15s}}
+.pe-g[open] .pe-sum::before{{transform:rotate(90deg)}}
+.pe-slbl{{flex:1;font-size:13px;font-weight:700;color:{c['text']}}}
+.pe-sn{{width:84px;text-align:right;font-size:12.5px}}
+.pe-spct{{width:52px;text-align:right;font-size:12.5px}}
+.pe-shd{{display:flex;align-items:center;gap:6px;padding:2px 2px 4px;border-bottom:1px solid {c['border']}}}
+.pe-shd div{{font-size:9.5px!important;font-weight:800;color:{c['muted']}!important;letter-spacing:.04em}}
+.pe-shd .pe-slbl{{flex:1}}
+.pe-tick{{font-size:10px;color:{c['muted']};padding:0 2px 6px 18px}}
+.pe-scroll{{overflow-x:auto;padding:0 2px 8px 18px}}
+.pe-leg{{display:flex;gap:10px;align-items:center;padding:4px 0;min-width:430px}}
+.pe-lhd div{{font-size:8.5px!important;font-weight:800;color:{c['muted']}!important;letter-spacing:.03em}}
+.pe-lstk{{width:52px;font-size:11.5px;font-weight:700;color:{c['text']}}}
+.pe-ln{{width:60px;text-align:right;font-size:11.5px;color:{c['muted']}}}
+.pe-tot{{display:flex;align-items:center;gap:6px;padding:9px 2px;border-top:2px solid {c['border']}}}
+.pe-tot .pe-slbl{{font-weight:900}}
+</style>"""
+    tag = _btag("🗓️ POSITIONS BY EXPIRY",
+                "open short puts &amp; calls · P/L collecting + cash reserve by week · excl. LEAPs &amp; held shares",
+                ck.LIGHT if ck._is_light(c.get("bg", "")) else ck.DARK)
+    return (f"<div class='ck-card ck-fcard pe-wrap'>{tag}{css}{hero}{bar}"
+            f"<div class='pe-tbl'>{sumhdr}{rows}{total}</div></div>")
 
 
 def _cc_deploy_card(df, c: dict) -> str:
@@ -1980,6 +2433,23 @@ def _leap_alert(df, P: dict) -> str:
             f"font-weight:800;margin-bottom:6px'>🚀 LEAP in profit · {msg}</div>{chips}</div>")
 
 
+def _fg_arc_html(score: int, P: dict) -> str:
+    """Compact CNN-style half-gauge for Fear & Greed — a conic-gradient ring split into the 5 zones
+    with a rotated needle at the score. Pure CSS (Streamlit strips <svg>), mirrors the iPhone FGArc.
+    CNN convention: fear = RED (left), greed = GREEN (right)."""
+    zones = [(0, 25, "#dc2626"), (25, 45, "#f97316"), (45, 56, "#e3b23c"),
+             (56, 75, "#4ade80"), (75, 100, "#16a34a")]
+    s = max(0, min(100, score))
+    zcol = next((c for lo, hi, c in zones if lo <= s < hi or (hi >= 100 and s >= lo)), P["mut"])
+    rot = s / 100 * 180 - 90                                    # -90°=left(0) · 0°=top(50) · +90°=right(100)
+    return (f"<span class='fga'>"
+            f"<span class='fga-ring'></span>"
+            f"<span class='fga-needle' style='transform:rotate({rot:.1f}deg)'></span>"
+            f"<span class='fga-hub'></span>"
+            f"<span class='fga-num' style='color:{zcol}'>{score}</span>"
+            f"</span>")
+
+
 def _market_snapshot_html(P: dict) -> str:
     """One-line market snapshot above the regime cards — SPY · QQQ day-change + the Fear & Greed
     index — mirroring the iPhone Market Regimes header (which the web was missing). SPY/QQQ
@@ -1994,14 +2464,19 @@ def _market_snapshot_html(P: dict) -> str:
         chg = d.get("chg") or 0
         col = P["green"] if chg >= 0 else P["red"]
         fut = "<span class='ms-fut'>fut</span>" if d.get("fut") else ""
+        ah_html = ""
+        if d.get("ah") is not None:
+            ahv = d["ah"]
+            ahc = P["green"] if ahv >= 0 else P["red"]
+            ahlbl = "PRE" if d.get("ah_pre") else "AH"
+            ah_html = (f"<span class='ms-ah'>{ahlbl} <span style='color:{ahc}'>"
+                       f"{ahv * 100:+.2f}%</span></span>")
         parts.append(f"<span class='ms-item'><span class='ms-l'>{lbl}{fut}</span>"
-                     f"<span class='ms-v' style='color:{col}'>{chg * 100:+.2f}%</span></span>")
+                     f"<span class='ms-v' style='color:{col}'>{chg * 100:+.2f}%</span>{ah_html}</span>")
     if fg:
         s = fg["score"]
-        fgc = P["green"] if s < 45 else P["gold"] if s < 56 else P["red"]
-        parts.append(f"<span class='ms-item'><span class='ms-l'>F&amp;G</span>"
-                     f"<span class='ms-v' style='color:{fgc}'>{s}</span>"
-                     f"<span class='ms-r' style='color:{fgc}'>{fg['rating']}</span></span>")
+        parts.append(f"<span class='ms-item ms-fg'>{_fg_arc_html(s, P)}"
+                     f"<span class='ms-fgl'>F&amp;G · {fg['rating']}</span></span>")
     if not parts:
         return ""
     row = "<span class='ms-div'></span>".join(parts)
@@ -2013,7 +2488,20 @@ background:{P['plo']};border:1px solid {P['line']};border-radius:12px}}
 .ms-v{{font-size:15px;font-weight:800;font-variant-numeric:tabular-nums}}
 .ms-r{{font-size:11px;font-weight:700}}
 .ms-fut{{font-size:8px;color:{P['mut']};margin-left:2px;vertical-align:super}}
+.ms-ah{{font-size:9.5px;font-weight:700;color:{P['mut']};margin-left:5px;letter-spacing:.02em;font-variant-numeric:tabular-nums}}
 .ms-div{{width:1px;height:20px;background:{P['line']};align-self:center}}
+.ms-fg{{flex-direction:column;align-items:center;gap:0}}
+.ms-fgl{{font-size:9px;font-weight:700;color:{P['mut']};letter-spacing:.02em;margin-top:1px}}
+.fga{{position:relative;width:84px;height:58px;display:inline-block;overflow:hidden}}
+.fga-ring{{position:absolute;top:0;left:0;width:84px;height:84px;border-radius:50%;
+background:conic-gradient(from 270deg,#dc2626 0deg 45deg,#f97316 45deg 81deg,#e3b23c 81deg 100deg,#4ade80 100deg 135deg,#16a34a 135deg 180deg,transparent 180deg 360deg);
+-webkit-mask:radial-gradient(circle 42px at 42px 42px,transparent 29px,#000 30px);
+mask:radial-gradient(circle 42px at 42px 42px,transparent 29px,#000 30px)}}
+.fga-needle{{position:absolute;left:41px;bottom:16px;width:2px;height:30px;border-radius:1px;
+background:{P['ink']};transform-origin:bottom center}}
+.fga-hub{{position:absolute;left:38px;bottom:13px;width:7px;height:7px;border-radius:50%;background:{P['ink']}}}
+.fga-num{{position:absolute;left:0;right:0;bottom:0;text-align:center;font-size:15px;font-weight:800;
+font-variant-numeric:tabular-nums}}
 </style>"""
     return f"{css}<div class='ms-bar'>{row}</div>"
 
@@ -2329,6 +2817,7 @@ def render(c: dict) -> None:
         {_goalbar_card(_pd, P)}
       </div>
       {_summary_grid(r, P)}
+      {_portfolio_card(r, data.get("ext"), P)}
       {_ytd_card(r, data.get("ext"), P, _perf_ytd_d)}
       {_perf}
       {_portfolio_mix_card(tdf, r, P)}
@@ -2346,6 +2835,12 @@ def render(c: dict) -> None:
     </div>"""
     html = "\n".join(line.lstrip() for line in html.splitlines())
     st.markdown(html, unsafe_allow_html=True)
+
+    # 🗓️ Positions by Expiry (combined book, open short options) — iPhone-parity card. Rendered via
+    # st.html so its <details> drill + CSS come through verbatim.
+    _pe = _positions_by_expiry_card(tdf, c)
+    if _pe:
+        st.html(_pe)
 
     # 📅 Premium Collection drill-down (Year → Month → Week → Account → Stock). Rendered with
     # st.html, not folded into the markdown above, so the <details> chevron tree and its CSS come

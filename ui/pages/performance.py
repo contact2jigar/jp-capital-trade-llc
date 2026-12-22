@@ -75,6 +75,22 @@ def render(c: dict) -> None:
                     label_visibility="collapsed", key="perf_gran")
 
     if gran == "Monthly":
+        mview = st.radio("View", ["📋 Grid", "📈 Charts"], horizontal=True,
+                         label_visibility="collapsed", key="perf_month_view")
+    else:
+        mview = None
+
+    if gran == "Monthly" and mview == "📋 Grid":
+        # Google-Sheet layout: month rows × every Start/End/Chg/%Chg column, frozen Date, colored %.
+        grid = _grid()
+        if not grid.empty and len(grid) >= 3:
+            rows = grid.values.tolist()
+            st.markdown(_summary_cards(c, rows[0]), unsafe_allow_html=True)
+            hdr = [str(x).strip() for x in rows[1]]
+            data = [r for r in rows[2:] if str(r[0]).strip()]
+            st.markdown(_table(c, hdr, data), unsafe_allow_html=True)
+
+    if gran == "Monthly" and mview == "📈 Charts":
         df, series = benchmark.monthly_df()
         if not df.empty:
             st.markdown(benchmark.header_dollar(c, df, series, "monthly"), unsafe_allow_html=True)
@@ -145,17 +161,6 @@ def render(c: dict) -> None:
             st.markdown(benchmark.header_index(c, mdf, series, pick, colmap), unsafe_allow_html=True)
             st.altair_chart(benchmark.chart(c, mdf, series, mode="index", x_fmt="%b %d",
                                             tip_fmt="%b %d, %Y"), use_container_width=True)
-
-    # The full monthly IRA·LLC·SPY·QQQ table lives under the Monthly view.
-    if gran == "Monthly":
-        grid = _grid()
-        if not grid.empty and len(grid) >= 3:
-            rows = grid.values.tolist()
-            st.write("")
-            st.markdown(_summary_cards(c, rows[0]), unsafe_allow_html=True)
-            hdr = [str(x).strip() for x in rows[1]]
-            data = [r for r in rows[2:] if str(r[0]).strip()]
-            st.markdown(_table(c, hdr, data), unsafe_allow_html=True)
 
     # 🧭 Sector Scoreboard — SPDR sectors vs SPY, YTD→20y (live from Yahoo).
     from ui import sector_board

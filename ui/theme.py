@@ -149,6 +149,11 @@ def apply_theme(name: str) -> dict:
       .sb-logo-sub {{ font-size:10px; color:{c['muted']}; margin-top:1px; }}
       .sb-section {{ font-size:10px; font-weight:700; letter-spacing:1.5px; text-transform:uppercase;
                      color:{c['muted']}; padding:14px 6px 5px; display:block; }}
+      a.sb-section {{ display:flex !important; align-items:center; justify-content:space-between;
+                      text-decoration:none !important; cursor:pointer; border-radius:6px;
+                      transition:color .1s, background .1s; }}
+      a.sb-section:hover {{ color:{c['text']} !important; background:{c['nav_hover']} !important; }}
+      .sb-caret {{ font-size:9px; opacity:.65; margin-left:8px; }}
       .sb-item {{ display:flex !important; align-items:center !important; gap:8px;
                   padding:8px 12px !important; margin:2px 0 !important; border-radius:7px !important;
                   font-size:14px !important; color:{c['text']} !important; font-weight:600 !important;

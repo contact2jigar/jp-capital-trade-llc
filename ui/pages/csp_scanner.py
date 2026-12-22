@@ -697,22 +697,43 @@ def watchlist_types() -> list:
     return [t for t in types if t != "All"]
 
 
-def default_hunt_inputs(types: list | None = None, min_dte: int = 22) -> dict | None:
-    """WatchList hunt inputs for the Decision Desk's ▶ Run — the Decision Desk always runs
-    the WatchList (never a Scanner result). `types` picks the buckets (default Growth/Alt/
-    Spec). Prices the first weekly expiry ≥ `min_dte` DTE, AOR 30, Δ 0.30. None if the
-    WatchList/expiry list is empty."""
+def watchlist_symbols(types: list | None = None) -> list:
+    """Every ticker on the WatchList (across all buckets) — for the Decision Desk's
+    specific-stock picker, so a run can target a few names instead of whole buckets.
+    Pass `types` to limit the pool to those buckets (Trade-Builder-style: the Stock-type
+    picker filters the Stocks list)."""
+    _, by_type = gsheet.watchlist_by_type()
+    want = set(types) if types else None
+    return sorted({tk for t, ts in by_type.items()
+                   if t != "All" and (want is None or t in want) for tk in ts})
+
+
+def default_hunt_inputs(types: list | None = None, min_dte: int = 22,
+                        stocks: list | None = None, exp_iso: str | None = None) -> dict | None:
+    """WatchList hunt inputs for the Decision Desk's ▶ Run. By default it runs whole
+    WatchList buckets (`types`, default Growth/Alt/Spec) at the first weekly expiry ≥
+    `min_dte` DTE. Two overrides (Trade-Builder-style): pass `stocks` to scan only those
+    specific tickers, and/or `exp_iso` to price that exact expiry date. AOR 30, Δ 0.30.
+    None if the resulting stock/expiry list is empty."""
     _, by_type = gsheet.watchlist_by_type()
     cat_map = {tk: t for t, ts in by_type.items() if t != "All" for tk in ts}
-    want = types if types else _DEFAULT_TYPES
-    chosen = [t for t in want if t in by_type] or [t for t in by_type if t != "All"][:1]
-    stocks = sorted({tk for t in chosen for tk in by_type.get(t, [])})
     today = date.today()
-    exps = csp_pricing.expiry_choices(today, int(min_dte))
-    if not stocks or not exps:
+    if stocks:                                          # explicit names win over the buckets
+        use_stocks = sorted({tk for tk in stocks})
+    else:
+        want = types if types else _DEFAULT_TYPES
+        chosen = [t for t in want if t in by_type] or [t for t in by_type if t != "All"][:1]
+        use_stocks = sorted({tk for t in chosen for tk in by_type.get(t, [])})
+    if exp_iso:                                         # explicit expiry date wins over min_dte
+        exp = date.fromisoformat(exp_iso)
+    else:
+        exps = csp_pricing.expiry_choices(today, int(min_dte))
+        if not exps:
+            return None
+        exp = exps[1] if len(exps) > 1 else exps[0]     # matches the scanner's default (index=1)
+    if not use_stocks:
         return None
-    exp = exps[1] if len(exps) > 1 else exps[0]        # matches the scanner's default (index=1)
-    return {"stocks": stocks, "cat_map": cat_map, "exp_iso": exp.isoformat(),
+    return {"stocks": use_stocks, "cat_map": cat_map, "exp_iso": exp.isoformat(),
             "label": f"{exp:%b %d} ({(exp - today).days}d)", "aor": 30.0, "delta": 0.30,
             "vix": _current_vix(), "dte": (exp - today).days}
 
@@ -857,13 +878,13 @@ def _scan(stocks: list, cat_map: dict, target_iso: str, aor_floor: float,
 
 # (display label, source column in the scan df) — "__exp__" is filled with the hunt expiry.
 _SCAN_VIEW = [("Ticker", "Ticker"), ("Setup", "Setup"), ("Type", "Type"), ("Price", "Price"),
-              ("Chg%", "Chg%"), ("Strike", "Strike"), ("Disc%", "Cushion"), ("Off High", "% off High"),
-              ("4mo↓", "Off4mo"), ("RSI", "RSI"), ("BB", "BB"), ("MACD", "MACD"),
+              ("Chg%", "Chg%"), ("Strike", "Strike"), ("Disc%", "Cushion"), ("↓ 52w Hi", "% off High"),
+              ("↓ 4mo Hi", "Off4mo"), ("RSI", "RSI"), ("BB", "BB"), ("MACD", "MACD"),
               ("Earnings", "Earnings"), ("Δ", "Δ"), ("Prem", "Prem"), ("AOR", "AOR"),
               ("Expiry", "__exp__"), ("Trend", "Trend"), ("HM", "HM"), ("Financials", "Financials"),
               ("P/E", "P/E"), ("IV", "IV"), ("Industry", "Industry"),
               ("Company", "Name")]
-_SCAN_RIGHT = {"Price", "Chg%", "Strike", "Disc%", "Off High", "4mo↓", "Δ", "Prem", "AOR", "P/E", "IV"}
+_SCAN_RIGHT = {"Price", "Chg%", "Strike", "Disc%", "↓ 52w Hi", "↓ 4mo Hi", "Δ", "Prem", "AOR", "P/E", "IV"}
 _SCAN_CENTER = {"RSI", "MACD", "Trend"}
 
 
@@ -871,8 +892,10 @@ def scan_table_html(df, c: dict, expiry: str = "—", scanning: str | None = Non
     """Table 2 — the full scan result: every scanned name, all columns, themed. Plain
     st.markdown HTML (no JS) so it can grow live during the scan without iframe flicker."""
     import html as _h
+    from ui.pages.stock_scope import signals_html, signals_header_html, ticker_signals
     if df is None or getattr(df, "empty", True):
         return ""
+    scanning_now = scanning is not None   # skip the (cached) signal pull on live redraws
 
     def _n(v):
         try:
@@ -891,10 +914,12 @@ def scan_table_html(df, c: dict, expiry: str = "—", scanning: str | None = Non
             x = _n(v)
             return (f"{x:+.1f}%" if x is not None else s), \
                 (f"color:{c['pos'] if x>0 else c['neg'] if x<0 else c['muted']};font-weight:700" if x is not None else "")
-        if label == "Off High": x = _n(v); return (f"{x:.0f}%" if x is not None else s), ""
-        if label == "4mo↓":
+        if label == "↓ 52w Hi":
             x = _n(v)
-            return (f"{x:.1f}%" if x is not None else s), (f"color:{c['pos']};font-weight:700" if (x is not None and x >= 20) else "")
+            return (f"{'↓' if x >= 0 else '↑'}{abs(x):.0f}%" if x is not None else s), ""
+        if label == "↓ 4mo Hi":
+            x = _n(v)
+            return (f"{'↓' if x >= 0 else '↑'}{abs(x):.1f}%" if x is not None else s), (f"color:{c['pos']};font-weight:700" if (x is not None and x >= 20) else "")
         if label == "AOR":
             x = _n(v)
             if x is None:
@@ -929,6 +954,10 @@ def scan_table_html(df, c: dict, expiry: str = "—", scanning: str | None = Non
         f"<th style='position:sticky;top:0;z-index:2;background:{c['raised']};color:{c['text']};"
         f"border:1px solid {c['border']};padding:6px 8px;text-align:{_al(l)};font-size:10.5px;"
         f"font-weight:700;white-space:nowrap'>{_h.escape(l)}</th>" for l, _ in _SCAN_VIEW)
+    # Signals lane header (same BIAS·RSI·BB·MACD·HM·CDL·STO block as the Recovery Portfolio)
+    head += (f"<th style='position:sticky;top:0;z-index:2;background:{c['raised']};"
+             f"border:1px solid {c['border']};padding:6px 8px;text-align:left;white-space:nowrap'>"
+             f"{signals_header_html(c)}</th>")
     body = ""
     for _, row in df.iterrows():
         tds = ""
@@ -938,6 +967,11 @@ def scan_table_html(df, c: dict, expiry: str = "—", scanning: str | None = Non
                     f"color:{c['text']};font-size:11px;text-align:{_al(l)};")
             stick = f"position:sticky;left:0;z-index:1;background:{c['panel']};" if l == "Ticker" else ""
             tds += f"<td style='{base}{stick}{stl}'>{_h.escape(disp)}</td>"
+        tkr = str(row.get("Ticker", "")).strip()
+        sig = (f"<span style='color:{c['muted']}'>·</span>" if scanning_now
+               else (signals_html(c, ticker_signals(tkr)) if tkr else "—"))
+        tds += (f"<td style='border:1px solid {c['border']};padding:4px 8px;white-space:nowrap;"
+                f"text-align:left;'>{sig}</td>")
         body += f"<tr>{tds}</tr>"
     note = (f"<div style='font-size:11px;color:{c['muted']};padding:3px 2px'>⏳ Scanning… {scanning}</div>"
             if scanning else "")

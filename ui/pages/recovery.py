@@ -19,7 +19,9 @@ import streamlit as st
 
 from services import gsheet, option_chain
 from logic import csp_pricing
+from logic import price_walls
 from logic import reconcile as rc
+from logic.market_calendar import market_expiry
 from ui import state
 from ui.rules_card import rules_card
 from ui.pages.stock_scope import ticker_signals, signals_html
@@ -87,7 +89,8 @@ def _fridays(n: int = 10) -> list[date]:
     """The next `n` option-expiry Fridays, starting with this week's (or today if Friday)."""
     today = date.today()
     d = today + timedelta(days=(4 - today.weekday()) % 7)        # Mon=0 … Fri=4
-    return [d + timedelta(days=7 * i) for i in range(n)]
+    # roll each Friday back off market holidays (Christmas 12/25 → Thu 12/24)
+    return [market_expiry(d + timedelta(days=7 * i)) for i in range(n)]
 
 
 def _nearest_idx(dates: list[date], dte_target: int) -> int:
@@ -127,11 +130,15 @@ def _liquid(r, max_ratio: float = 2.5) -> bool:
 
 @st.cache_data(ttl=120, show_spinner=False)
 def _cc_suggest(stock: str, spot: float, target_delta: float, dte_target: int,
-                max_aor: float = 0.0, cboe_first: bool = False, use_mid: bool = False) -> dict | None:
+                max_aor: float = 0.0, cboe_first: bool = False, use_mid: bool = False,
+                orig: float = 0.0) -> dict | None:
     """A ~target_delta covered call near `dte_target` days out: {strike, delta, prem, aor, dte}.
 
     `max_aor` (%, 0 = off) CAPS the annualized return: if the Δ-pick is richer, the strike steps
-    further OTM (richest strike still ≤ cap) — less premium but MORE upside room for the recovery."""
+    further OTM (richest strike still ≤ cap) — less premium but MORE upside room for the recovery.
+    EXCEPTION: once the Δ-pick's strike reaches `orig` (the original assigned strike), the cap is
+    lifted — being called at/above full recovery is the goal, so a rich premium there is a WIN, not
+    something to push away from."""
     if spot <= 0:
         return None
     # Bulk CBOE feed: ONE request returns the whole chain with REAL delta (no BS
@@ -180,7 +187,10 @@ def _cc_suggest(stock: str, spot: float, target_delta: float, dte_target: int,
             if best is not None:
                 # AOR cap: if the Δ-pick is richer than max_aor, step further OTM for more upside —
                 # richest strike still within the cap; if none qualify, the furthest OTM.
-                if max_aor and best.get("aor") and best["aor"] > max_aor:
+                # …BUT once the pick is at/above the ORIGINAL assigned strike, skip the cap: a rich
+                # premium that gets you called at full recovery is a win, not an overshoot to avoid.
+                above_orig = orig > 0 and best["strike"] >= orig - 1e-6
+                if max_aor and not above_orig and best.get("aor") and best["aor"] > max_aor:
                     capped = [x for x in cands if x.get("aor") and x["aor"] <= max_aor]
                     best = (max(capped, key=lambda x: x["aor"]) if capped
                             else min(cands, key=lambda x: x.get("aor") or 9e9))
@@ -188,6 +198,21 @@ def _cc_suggest(stock: str, spot: float, target_delta: float, dte_target: int,
                 best["chg_pct"] = chg_pct
                 return best
     return None
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _call_wall(stock: str, max_dte: int, cboe_first: bool = False) -> float | None:
+    """GEX call wall (resistance ceiling) for `stock` — the SAME engine the 🏛️ Price Wall page
+    uses (logic.price_walls.analyze). Needs the FULL chain (the wall usually sits well above spot,
+    outside the picker's ±band), so this pulls its own unbanded chain. None if unavailable."""
+    try:
+        chain = option_chain.load_chain(stock, max_dte=max_dte, cboe_first=cboe_first)
+        data = price_walls.analyze(chain)
+        cw = (data or {}).get("call_wall")
+        s = cw.get("strike") if cw else None
+        return float(s) if s else None
+    except Exception:
+        return None
 
 
 def _cc_candidates(stock: str, spot: float, dte_target: int, cboe_first: bool = False,
@@ -249,11 +274,156 @@ def _auto_pick(cands: list[dict], orig: float, be: float, min_aor: float = 15.0,
     return best
 
 
+def _recovery_pdf(piles: list, pick, _reserve, wlabel: str, mode_lbl: str, pricing: str) -> bytes:
+    """Recovery (covered-call) plan as a landscape PDF: economics tiles → per-expiry batches, each
+    a positions table with a TOTAL row. Light theme for print. Mirrors the on-screen By-Expiry view."""
+    from io import BytesIO
+    from reportlab.lib.pagesizes import letter, landscape
+    from reportlab.lib import colors as rc
+    from reportlab.lib.units import inch
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+
+    POS = rc.HexColor("#1a7f37"); NEG = rc.HexColor("#cf222e"); GOLD = rc.HexColor("#9a6700")
+    MUT = rc.HexColor("#6b7280"); INK = rc.HexColor("#111827"); HEADBG = rc.HexColor("#1f2937")
+    LINE = rc.HexColor("#d0d7de"); BAND = rc.HexColor("#f6f8fa")
+    styles = getSampleStyleSheet()
+    h1 = ParagraphStyle("h1", parent=styles["Title"], fontSize=17, textColor=INK, alignment=0, spaceAfter=1)
+    meta = ParagraphStyle("meta", parent=styles["Normal"], fontSize=8.5, textColor=MUT, spaceAfter=6)
+    gsty = ParagraphStyle("grp", parent=styles["Normal"], fontSize=10.5, textColor=HEADBG,
+                          fontName="Helvetica-Bold", spaceBefore=11, spaceAfter=3)
+
+    def col(v):  # pos/neg color for a signed number string we already formatted
+        return POS if v >= 0 else NEG
+
+    story = []
+    story.append(Paragraph("Recovery — Covered Calls", h1))
+    story.append(Paragraph(f"{datetime.now():%Y-%m-%d} &nbsp;·&nbsp; mode <b>{mode_lbl}</b> "
+                           f"&nbsp;·&nbsp; expiry <b>{wlabel}</b> &nbsp;·&nbsp; pricing {pricing} "
+                           f"&nbsp;·&nbsp; every CC called at its suggested strike", meta))
+
+    # ── aggregate economics (same math as the on-screen tiles) ──
+    prem_cycle = upside = net_basis = cur_value = 0.0
+    covered = 0
+    for p in piles:
+        if not p.get("incl", True):
+            continue
+        s = pick(p)
+        if not s or p.get("called"):
+            continue
+        sh = p.get("dep", p["shares"])
+        covered += 1
+        prem_cycle += s["prem"] * sh
+        upside += max(0.0, s["strike"] - p["cur"]) * sh
+        net_basis += (s["strike"] - p["wbe"]) * sh
+        cur_value += p["cur"] * sh
+    total_called = prem_cycle + upside
+
+    def tile(lbl, val, cl, sub=""):
+        s = f"<br/><font size=7 color='#6b7280'>{sub}</font>" if sub else ""
+        return Paragraph(f"<font size=7.5 color='#6b7280'>{lbl}</font><br/>"
+                         f"<font size=13 color='{cl}'><b>{val}</b></font>{s}", styles["Normal"])
+    hero = Table([[tile("PREMIUM", "+" + _money(prem_cycle), "#1a7f37", f"{covered} piles · {wlabel}"),
+                   tile("TOTAL UPSIDE", "+" + _money(upside), "#1a7f37", "price gain if called"),
+                   tile("TOTAL IF CALLED", _money(total_called), "#111827", "premium + upside"),
+                   tile("NET vs BASIS", _money(net_basis), "#1a7f37" if net_basis >= 0 else "#cf222e",
+                        "where you land if called")]],
+                 colWidths=[2.5 * inch, 2.5 * inch, 2.5 * inch, 2.5 * inch])
+    hero.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.5, LINE), ("INNERGRID", (0, 0), (-1, -1), 0.5, LINE),
+                              ("VALIGN", (0, 0), (-1, -1), "TOP"), ("TOPPADDING", (0, 0), (-1, -1), 9),
+                              ("BOTTOMPADDING", (0, 0), (-1, -1), 9), ("LEFTPADDING", (0, 0), (-1, -1), 11)]))
+    story.append(hero); story.append(Spacer(1, 8))
+
+    tbl_base = [("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("BACKGROUND", (0, 0), (-1, 0), HEADBG),
+                ("TEXTCOLOR", (0, 0), (-1, 0), rc.white), ("FONTSIZE", (0, 0), (-1, -1), 8),
+                ("GRID", (0, 0), (-1, -1), 0.4, LINE), ("ALIGN", (2, 0), (-1, -1), "RIGHT"),
+                ("ALIGN", (0, 0), (1, -1), "LEFT"), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 3.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5), ("RIGHTPADDING", (0, 0), (-1, -1), 5)]
+    widths = [0.65, 0.5, 0.7, 1.0, 0.82, 0.55, 0.82, 0.72, 0.72, 0.5, 0.9, 0.85]
+    head = ["Stock", "Acct", "Current", f"New {wlabel}/Δ", "Premium", "AOR", "Break Even",
+            "Cur CC", "Orig", "Qty", "Deep Water", "If Called"]
+
+    # ── per-expiry batches (same grouping/sort as the By-Expiry screen) ──
+    today = date.today()
+    groups: dict[object, list] = {}
+    for p in piles:
+        groups.setdefault(p.get("cc_exp"), []).append(p)
+    order = sorted(groups.keys(), key=lambda e: (e is None, e or date.max))
+
+    for exp in order:
+        members = sorted(groups[exp], key=lambda p: (p["stock"], p["acct"]))
+        title = (exp.strftime("%b %d, %Y") if isinstance(exp, date) else "No expiry date")
+        dte = (exp - today).days if isinstance(exp, date) else None
+        when = (f" · in {dte}d" if (dte is not None and dte >= 0) else (f" · {abs(dte)}d ago" if dte is not None else ""))
+        called_sum = sum((pick(p)["strike"] if (pick(p) and not p.get("called")) else
+                          (p["cstrike"] if p.get("called") else 0.0)) * p.get("dep", p["shares"])
+                         for p in members if p.get("incl", True))
+        cap_sum = sum(_reserve(p) for p in members if p.get("incl", True))
+        orig_val = sum(p["wstrike"] * p.get("dep", p["shares"]) for p in members)
+        gain_now = called_sum - cap_sum
+        vs_strike = called_sum - orig_val
+        story.append(Paragraph(
+            f"{title}{when} &nbsp;·&nbsp; {len(members)} positions &nbsp;&nbsp; "
+            f"IF CALLED <b>{_money(called_sum)}</b> &nbsp;·&nbsp; "
+            f"upside <font color='{'#1a7f37' if gain_now >= 0 else '#cf222e'}'>"
+            f"{'+' if gain_now >= 0 else ''}{_money(gain_now)}</font> &nbsp;·&nbsp; "
+            f"vs strike <font color='{'#1a7f37' if vs_strike >= 0 else '#cf222e'}'>"
+            f"{'+' if vs_strike >= 0 else ''}{_money(vs_strike)}</font>", gsty))
+
+        data = [head]; cmds = []
+        tot_prem = tot_sh = tot_uw = tot_loss = 0.0
+        for p in members:
+            s = pick(p); sh = p.get("dep", p["shares"]); full = p["shares"]
+            cf = p.get("called"); cs = p["cstrike"]
+            uw = (p["cur"] - p["wstrike"]) * sh
+            loss_ifc = (s["strike"] - p["wstrike"]) * sh if (s and not cf) else 0.0
+            new_c = ("— called" if cf else
+                     (f"{_m2(s['strike'])} Δ{s['delta']:.2f}" if (s and s.get("delta") is not None)
+                      else (_m2(s["strike"]) if s else "…")))
+            data.append([
+                p["stock"], p["acct"], _m2(p["cur"]), new_c,
+                (_money(0.0) if cf else (_money(s["prem"] * sh) if s else "…")),
+                ("—" if cf else (f"{s['aor']:.0f}%" if (s and s.get("aor") is not None) else "…")),
+                _m2(p["wbe"]) + (" avg" if p.get("be_src") == "fid" else ""),
+                (_m2(cs) if cs else "—"),
+                ("—" if p.get("bought") else _m2(p["wstrike"])),
+                (f"{sh}/{full}" if sh < full else f"{sh}"),
+                _money(uw), (_money(0.0) if cf else (_money(loss_ifc) if s else "…")),
+            ])
+            ri = len(data) - 1
+            if p.get("incl", True) and s and not cf:
+                cmds.append(("TEXTCOLOR", (3, ri), (3, ri), POS if s["strike"] >= p["wbe"] else NEG))
+            cmds.append(("TEXTCOLOR", (10, ri), (10, ri), col(uw)))
+            cmds.append(("TEXTCOLOR", (11, ri), (11, ri), col(loss_ifc)))
+            if not p.get("incl", True):
+                cmds.append(("TEXTCOLOR", (0, ri), (-1, ri), MUT))
+            if p.get("incl", True):
+                tot_prem += (s["prem"] * sh if (s and not cf) else 0.0)
+                tot_sh += sh; tot_uw += uw; tot_loss += loss_ifc
+        # TOTAL row
+        data.append(["TOTAL", "", "", "", _money(tot_prem), "", "", "", "", f"{int(tot_sh)}",
+                     _money(tot_uw), _money(tot_loss)])
+        tr = len(data) - 1
+        cmds += [("FONTNAME", (0, tr), (-1, tr), "Helvetica-Bold"), ("BACKGROUND", (0, tr), (-1, tr), BAND),
+                 ("TEXTCOLOR", (4, tr), (4, tr), POS), ("TEXTCOLOR", (10, tr), (10, tr), col(tot_uw)),
+                 ("TEXTCOLOR", (11, tr), (11, tr), col(tot_loss))]
+        t = Table(data, colWidths=[w * inch for w in widths], repeatRows=1)
+        t.setStyle(TableStyle(tbl_base + cmds))
+        story.append(t)
+
+    buf = BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(letter), leftMargin=0.35 * inch, rightMargin=0.35 * inch,
+                            topMargin=0.4 * inch, bottomMargin=0.4 * inch, title="Recovery Covered Calls")
+    doc.build(story)
+    return buf.getvalue()
+
+
 def _recovery_rules(c: dict) -> None:
     rules_card(c,
                "Rebuilds your <b>cost basis</b> from the PUT assignments and finds the best covered-call "
                "strike to dig the position out — priced at the <b>bid</b> you actually collect.",
-               [("🎯 Pick", "only piles FREE to write (prior CC lapsed — Exp=Open=Close); of those, the third "
+               [("Pick (tinted row)", "only piles FREE to write (prior CC lapsed — Exp=Open=Close); of those, the third "
                             "closest to BREAK EVEN (smallest ↓ BE = least underwater = most recoverable) — "
                             "write these first. Piles under a live CC stay listed but aren't flagged"),
                 ("↓ BE", "how far today's price sits below break-even — the exit distance; closest to 0 wins"),
@@ -271,18 +441,30 @@ def _recovery_rules(c: dict) -> None:
                 ("Priority ladder", "original strike → break-even → below BE but AOR ≥ 15%"),
                 ("Manual Δ override", "35Δ … 10Δ when you want a specific delta instead of Auto"),
                 ("Max AOR %", "caps annualized return — if the pick is richer, the strike steps further "
-                              "OTM (more upside / recovery room); lower it (45 → 36) to free upside"),
+                              "OTM (more upside / recovery room); lower it (45 → 36) to free upside. "
+                              "No cap once the strike reaches your ORIG assigned strike (called at full recovery = win)"),
                 ("Pricing", "(bid+mid)/2 — a step above bid, more fillable than mid; last/mark only if no bids"),
                 ("Liquidity guard", "skips strikes with a junk bid-ask spread (stale / dead deep-OTM quotes)"),
+                ("Call wall", "GEX resistance ceiling (same engine as the 🏛️ Price Wall page), with its "
+                              "distance from CURRENT. A CC strike AT/ABOVE the wall (green) means price must "
+                              "break resistance to reach you — shares likelier KEPT; below the wall = reachable"),
                 ("CC expiry", "pick the actual Friday; prices the nearest writable expiry if a weekly is empty")])
 
 
+def _apply_deploy_qty(piles: list) -> None:
+    """Set p['dep'] = shares to write a CC on THIS cycle, read from the saved deploy-qty widgets
+    (default = all lots). Called BEFORE the Recovery tables so every economics number reflects the
+    chosen quantity; the editable panel (_qty_editor) renders AFTER the tables (Jigar's layout)."""
+    for p in piles:
+        lots = p["shares"] // 100
+        v = int(st.session_state.get(f"dep_{p['stock']}|{p['acct']}|{p['cc_exp']}", lots))
+        p["dep"] = max(0, min(v, lots)) * 100
+
+
 def _qty_editor(c: dict, piles: list) -> None:
-    """Deploy-quantity panel — sets p['dep'] = shares to write a CC on THIS cycle (default = all lots).
-    Every economics number in the Recovery tables below scales to the chosen quantity. Rendered as a
-    panel above the table because Streamlit can't place an editable input inside the styled HTML table."""
-    for p in piles:                              # default: deploy the whole pile
-        p["dep"] = p["shares"]
+    """Deploy-quantity panel — lets you set how many LOTS of each pile to write a CC on THIS cycle
+    (default = all). The saved values are read back by _apply_deploy_qty ABOVE, so editing here reruns
+    and every economics number in the tables rescales. Rendered BELOW the tables, per Jigar."""
     incl = [p for p in piles if p.get("incl", True)]
     if not incl:
         return
@@ -294,6 +476,17 @@ def _qty_editor(c: dict, piles: list) -> None:
         return f"{p['stock']}|{p['acct']}|{p['cc_exp']}"
     n_trim = sum(1 for p in incl
                  if int(st.session_state.get(f"dep_{_pkey(p)}", p['shares'] // 100)) < p['shares'] // 100)
+    n_zero = sum(1 for p in incl
+                 if int(st.session_state.get(f"dep_{_pkey(p)}", p['shares'] // 100)) == 0)
+    if n_zero == len(incl) and incl:            # every pile trimmed to 0 → all economics are $0
+        wc1, wc2 = st.columns([5, 1])
+        wc1.warning("⚠️ Every position is set to **0 lots**, so all PREMIUM / IF CALLED / AOR "
+                    "numbers below show **$0** — this is the deploy quantity, not the option price. "
+                    "Reset to full to price the covered calls →")
+        if wc2.button("↺ Reset all to full", key="dep_reset_top", use_container_width=True):
+            for p in incl:
+                st.session_state.pop(f"dep_{_pkey(p)}", None)
+            st.rerun()
     label = (f"🎯 Deploy quantity — lots to write a CC on this cycle  ·  {len(incl)} positions"
              + (f"  ·  {n_trim} trimmed" if n_trim else "  ·  all full"))
     with st.expander(label, expanded=bool(n_trim)):
@@ -318,7 +511,7 @@ def _qty_editor(c: dict, piles: list) -> None:
                 p["dep"] = int(v) * 100
 
 
-def _recovery_display(c: dict, piles: list, pick, _reserve, priced: bool, auto: bool,
+def _recovery_display(c: dict, piles: list, pick, _reserve, wall, priced: bool, auto: bool,
                       layout: str, wlabel: str, target_delta: float, min_aor: float,
                       max_aor: float, unreal: float) -> None:
     if not priced:
@@ -376,13 +569,13 @@ def _recovery_display(c: dict, piles: list, pick, _reserve, priced: bool, auto: 
             return (f"<div style='display:flex;align-items:center;padding:0 4px;font-size:16px;"
                     f"font-weight:800;color:{c['muted']};'>{sym}</div>")
 
-        # today → + premium → + upside → = projected: the whole story as one equation
-        eq = (f"<div style='display:inline-flex;align-items:stretch;flex-wrap:wrap;margin-top:10px;"
+        # the projected total IS the big number, so the inline equation shows only the components:
+        # projected = current + premium + upside (one line, saves vertical space)
+        eq = (f"<div style='display:inline-flex;align-items:stretch;flex-wrap:wrap;"
               f"border:1px solid {c['border']};border-radius:10px;overflow:hidden;background:{_raised};'>"
               f"{_eqcell('Current portfolio', _money(port_today), c['text'])}{_op('+')}"
               f"{_eqcell('Premium', '+' + _money(prem_cycle), c['pos'])}{_op('+')}"
-              f"{_eqcell('Upside', '+' + _money(upside), c['pos'])}{_op('=')}"
-              f"{_eqcell('Projected', _money(port_proj), _accent)}</div>")
+              f"{_eqcell('Upside', '+' + _money(upside), c['pos'])}</div>")
 
         st.markdown(
             f"<div style='background:{c['panel']};border:1px solid {c['border']};border-left:3px solid "
@@ -393,11 +586,14 @@ def _recovery_display(c: dict, piles: list, pick, _reserve, priced: bool, auto: 
             f"<span style='font-size:10.5px;font-weight:700;color:{c['muted']};background:{_raised};"
             f"border:1px solid {c['border']};border-radius:20px;padding:2px 11px;'>"
             f"all {covered} CCs called @ {mode_lbl} · exp {wlabel}</span></div>"
-            f"<div style='display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:6px;'>"
+            # one row: big projected total + gain badge  =  Current + Premium + Upside
+            f"<div style='display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:6px;'>"
+            f"<div style='display:flex;align-items:center;gap:10px;flex-wrap:wrap;'>"
             f"<span style='font-size:30px;font-weight:950;color:{c['text']};'>{_money(port_proj)}</span>"
             f"<span style='font-size:14px;font-weight:900;color:{c['pos']};background:{c['pos']}1f;"
             f"border-radius:8px;padding:3px 10px;'>+{_money(port_gain)} · +{port_pct:.1f}%</span></div>"
-            f"{eq}</div>", unsafe_allow_html=True)
+            f"<span style='font-size:20px;font-weight:800;color:{c['muted']};'>=</span>"
+            f"{eq}</div></div>", unsafe_allow_html=True)
 
     # ── Header: recovery economics, driven by the Δ / week selectors ──
     def _tile(label, value, color, sub=""):
@@ -500,8 +696,8 @@ def _recovery_display(c: dict, piles: list, pick, _reserve, priced: bool, auto: 
             # Column order (Jigar Nov 22): CURRENT · PREM · NEW · AOR · BREAK EVEN · CUR · ORIG,
             # with DEEP WATER + IF CALLED at the end (parity with the iPhone Recovery table).
             mhdrs = ("STOCK", "ACCOUNT", "RSI·BB·MACD·HM", "CURRENT", "PREM/SH", "PREMIUM",
-                     f"NEW STRIKE {wlabel} / Δ", "AOR", "BREAK EVEN", "CUR STRIKE", "ORIG STRIKE",
-                     "↓ BE", "RESERVE", "QTY", "% CHG", "DEEP WATER", "IF CALLED")
+                     f"NEW STRIKE {wlabel} / Δ", "CALL WALL", "AOR", "BREAK EVEN", "CUR STRIKE", "ORIG STRIKE",
+                     "vs CUR", "↓ BE", "RESERVE", "QTY", "% CHG", "DEEP WATER", "IF CALLED")
             mhead = "".join(f"<th style='background:{c['panel']};color:{c['muted']};border:1px solid {c['border']};"
                             f"padding:6px 12px;text-align:{'left' if i < 3 else 'right'};font-weight:800;"
                             f"font-size:11px;white-space:nowrap;'>{h}</th>" for i, h in enumerate(mhdrs))
@@ -561,18 +757,35 @@ def _recovery_display(c: dict, piles: list, pick, _reserve, priced: bool, auto: 
                                (c["pos"] if (p.get("under") or 0) >= 0 else c["neg"]), 800)
                 _chg_cell = (f"{s['chg_pct']:+.1f}%" if (s and s.get("chg_pct") is not None) else "—", "right",
                              (c["pos"] if (s and (s.get("chg_pct") or 0) >= 0) else c["neg"]) if s else c["muted"], 700)
+                # CALL WALL (GEX resistance ceiling) + its distance from CURRENT. Tint green when the
+                # suggested CC strike is AT/ABOVE the wall — price must break resistance to reach you,
+                # so the shares are likelier KEPT; muted when the strike sits below the wall (reachable).
+                cw = wall(p)
+                if cw:
+                    cw_dist = (cw - p["cur"]) / p["cur"] * 100 if p["cur"] else 0.0
+                    cw_col = c["pos"] if (s and s.get("strike") and s["strike"] >= cw) else c["muted"]
+                    cw_v = _m2(cw) + (f" <span style='font-size:9px;color:{c['muted']};font-weight:600'>"
+                                      f"{cw_dist:+.0f}%</span>")
+                else:
+                    cw_col, cw_v = c["muted"], "—"
+                _wall_cell = (cw_v, "right", cw_col, 700)
+                # NEW strike vs CURRENT % (its own cell so it can sit after ORIG STRIKE)
+                _vscur_cell = (("—" if cf else (f"{(s['strike']-p['cur'])/p['cur']*100:+.1f}%" if (s and p["cur"]) else "…")),
+                               "right", (c["muted"] if cf else ((c["pos"] if (s and (s['strike']-p['cur'])>=0) else c["neg"]) if s else c["muted"])), 700)
                 mcells = [
-                    (("🎯 " if p.get("pick") else "") + _stock_link(p["stock"], c), "left", c["text"], 800),  # STOCK
+                    (_stock_link(p["stock"], c), "left", c["text"], 800),  # STOCK (pick shown by row tint, no emoji)
                     (p["acct"], "left", c["muted"], 700),                                                      # ACCOUNT
                     (signals_html(c, ticker_signals(p["stock"])), "left", c["text"], 600),                     # signals
                     (_m2(p["cur"]), "right", c["muted"], 600),                                                 # CURRENT
                     (prsh_v, "right", c["muted"], 600),                                                        # PREM/SH
                     (prem_v, "right", prem_col, 800),                                                          # PREMIUM
                     (new_strike, "right", ns_col, ns_fw),                                                      # NEW STRIKE/Δ
+                    _wall_cell,                                                                                # CALL WALL (next to NEW STRIKE)
                     (aor_v, "right", aor_col, 800),                                                            # AOR
                     _be_cell,                                                                                  # BREAK EVEN
                     (_m2(cs) if cs else "—", "right", cs_col, 700),                                            # CUR STRIKE
                     ("—" if p.get("bought") else _m2(p["wstrike"]), "right", strike_col or c["muted"], 700),   # ORIG STRIKE
+                    _vscur_cell,                                                                               # vs CUR (NEW strike vs CURRENT %)
                     _under_cell,                                                                               # ↓ BE
                     (_money(reserve), "right", c["text"], 700),                                                # RESERVE
                     (qty_disp, "right", c["muted"], 600),                                                      # QTY
@@ -597,10 +810,12 @@ def _recovery_display(c: dict, piles: list, pick, _reserve, priced: bool, auto: 
                 ("", "right", c["muted"], 600),                                    # prem/sh
                 (_money(tot_prem), "right", c["pos"], 900),                        # premium
                 ("", "right", c["muted"], 600),                                    # new strike
+                ("", "right", c["muted"], 600),                                    # call wall
                 (f"{g['aor']:.0f}%", "right", warn, 900),                          # AOR
                 ("", "right", c["muted"], 600),                                    # break even
                 ("", "right", c["muted"], 600),                                    # cur strike
                 ("", "right", c["muted"], 600),                                    # orig strike
+                ("", "right", c["muted"], 600),                                    # vs CUR
                 ("", "right", c["muted"], 600),                                    # ↓ BE
                 (_money(tot_cap), "right", c["text"], 900),                        # reserve
                 (f"{tot_sh}", "right", c["muted"], 700),                           # qty
@@ -616,8 +831,7 @@ def _recovery_display(c: dict, piles: list, pick, _reserve, priced: bool, auto: 
                         f"<thead><tr>{mhead}</tr></thead><tbody>{mrows}</tbody>"
                         f"<tfoot><tr style='background:{c['raised']};'>{ftds}</tr></tfoot></table></div>",
                         unsafe_allow_html=True)
-        _recovery_rules(c)
-        return
+        return                                    # rules card renders in render(), AFTER the deploy panel
 
     # ── Positions table ──
     # Column order (Jigar Nov 22): NOW · PREM · NEW · Δ · AOR · BREAK EVEN · CUR CC · ORIG,
@@ -645,7 +859,7 @@ def _recovery_display(c: dict, piles: list, pick, _reserve, priced: bool, auto: 
         cs_col = (c["pos"] if cs >= p["wstrike"] else c["neg"]) if cs else c["muted"]
         otm = ((s["strike"] - p["cur"]) / p["cur"] * 100) if (s and not cf and p["cur"]) else None
         under_col = c["neg"] if (p["under"] or 0) < 0 else c["pos"]
-        _c_stock = (("🎯 " if p.get("pick") else "") + _stock_link(p["stock"], c), "left", c["text"], 800)
+        _c_stock = (_stock_link(p["stock"], c), "left", c["text"], 800)   # pick shown by row tint, no emoji
         _c_ac = (p["acct"], "left", c["muted"], 700)
         _c_sig = (signals_html(c, ticker_signals(p["stock"])), "left", c["text"], 600)
         _c_orig = ("—" if p.get("bought") else _m2(p["wstrike"]), "right", strike_col or c["muted"], 700)
@@ -680,7 +894,7 @@ def _recovery_display(c: dict, piles: list, pick, _reserve, priced: bool, auto: 
                 f"<table style='border-collapse:collapse;width:max-content;min-width:100%;'>"
                 f"<thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table></div>", unsafe_allow_html=True)
     st.caption("STRIKE & BREAK EVEN tinted green when the suggested CC is at/above basis, red when below.")
-    _recovery_rules(c)
+    # rules card renders in render(), AFTER the deploy panel (Jigar's layout)
 
 
 def render(c: dict) -> None:
@@ -696,24 +910,26 @@ def render(c: dict) -> None:
         _rec_chart_dialog()
 
     # ── control bar: dropdowns · Scope · ▶ Go (price) · ↻ Refresh ──
-    ca, cmi, cma, cb, cc, cx, cp, cs, cg, cr = st.columns([0.9, 0.82, 0.82, 1.2, 0.9, 0.85, 0.9, 1.1, 0.6, 0.64],
-                                                          vertical_alignment="bottom")
+    ca, cmi, cma, cb, ceb, cx, cp, cs, cg, cr = st.columns([0.9, 0.82, 0.82, 1.2, 1.15, 0.85, 0.9, 1.1, 0.6, 0.64],
+                                                           vertical_alignment="bottom")
     dsel = ca.selectbox("Target Δ", ["Auto", "35Δ", "30Δ", "25Δ", "20Δ", "15Δ", "10Δ"],
                         index=0, key="rec_delta")
-    minaor_i = cmi.number_input("Min AOR %", min_value=0, max_value=60, value=15, step=1,
+    minaor_i = cmi.number_input("Min AOR %", min_value=0, max_value=60, value=25, step=5,
                                 key="rec_minaor",
                                 help="Auto floor — the LOWEST AOR Auto will accept. Auto picks the "
                                      "highest strike ≤ your cost whose AOR ≥ this (only used in Auto)")
-    maxaor_i = cma.number_input("Max AOR %", min_value=10, max_value=100, value=45, step=1,
+    maxaor_i = cma.number_input("Max AOR %", min_value=10, max_value=100, value=100, step=5,
                                 key="rec_maxaor",
                                 help="Caps annualized return — lower it to push strikes further "
                                      "OTM for MORE upside / recovery room (e.g. 45 → 36)")
     fris = _fridays()
     exp_sel = cb.selectbox("CC expiry", fris, index=_nearest_idx(fris, 14),
                            format_func=_fri_label, key="rec_exp")      # actual dates, not 2w/3w/4w
-    layout = cc.selectbox("Layout", ["By Expiry", "Positions"], index=0, key="rec_layout")
-    cx.markdown("<div style='height:0.35rem'></div>", unsafe_allow_html=True)   # drop the checkbox onto the row
-    cboe_only = cx.checkbox("⚡ CBOE only", value=True, key="rec_cboe",
+    layout = "By Expiry"                                    # Layout selector removed — always By Expiry (Jigar Nov 29)
+    # label ON TOP (like "Pricing"), checkbox UNDER it, no emoji (Jigar Nov 29)
+    cx.markdown(f"<div style='font-size:0.875rem;color:{c.get('text', '#e6e6e6')};"
+                f"margin-bottom:0.3rem;white-space:nowrap;'>CBOE only</div>", unsafe_allow_html=True)
+    cboe_only = cx.checkbox("CBOE only", value=True, key="rec_cboe", label_visibility="collapsed",
                             help="Skip Robinhood's slow per-contract pull — use the fast bulk CBOE feed "
                                  "(one request, real delta, ~15-min delayed). Uncheck for RH live prices (slower).")
     pricing = cp.segmented_control("Pricing", ["Bid", "Mid"], default="Bid", key="rec_pricing",
@@ -736,7 +952,8 @@ def render(c: dict) -> None:
         st.cache_data.clear()
         st.session_state["rec_committed"] = {"dsel": dsel, "dte": int(dte_live),
                                              "wlabel": wlabel_live, "maxaor": int(maxaor_i),
-                                             "minaor": int(minaor_i)}
+                                             "minaor": int(minaor_i),
+                                             "batch": st.session_state.get("rec_expbatch", "All")}
         st.session_state.pop("rec_priced", None)     # force a fresh pull on ▶ Go only
 
     committed = st.session_state.get("rec_committed")
@@ -924,6 +1141,25 @@ def render(c: dict) -> None:
     # include / exclude: pick which piles to write CCs on — every premium / if-called / AOR total
     # below reflects only the selected ones (default = all).
     if piles:
+        # ── Expiry-batch filter — price/show only ONE existing-CC batch (fewer CBOE pulls) or All ──
+        def _batch_label(e):
+            return e.strftime("%b %d, %Y") if isinstance(e, date) else "No expiry"
+        batch_opts = ["All"] + [_batch_label(e) for e in
+                                sorted({p["cc_exp"] for p in piles},
+                                       key=lambda e: e if isinstance(e, date) else date.max)]
+        with ceb:
+            _bsel = st.selectbox("Expiry batch", batch_opts, key="rec_expbatch",
+                                 help="Price & show only ONE existing-CC expiry batch — fewer CBOE pulls, "
+                                      "faster ▶ Go. 'All' = every batch.")
+        eff_batch = (committed or {}).get("batch", "All") if priced else _bsel
+        if eff_batch != "All" and eff_batch not in batch_opts:
+            eff_batch = "All"                                  # committed batch no longer exists → All
+        if eff_batch != "All":
+            piles = [p for p in piles if _batch_label(p["cc_exp"]) == eff_batch]
+        if not piles:
+            st.info(f"No piles in the {eff_batch} batch.")
+            return
+
         sa_ct: dict = {}
         for p in piles:
             sa_ct[(p["stock"], p["acct"])] = sa_ct.get((p["stock"], p["acct"]), 0) + 1
@@ -947,7 +1183,8 @@ def render(c: dict) -> None:
         st.info("No assigned-share piles found.")
         return
 
-    _qty_editor(c, piles)        # per-pile deploy quantity (sets p["dep"]; default = full lots)
+    _apply_deploy_qty(piles)     # read saved per-pile deploy qty (sets p["dep"]; default = full lots)
+                                 # — the editable panel renders AFTER the tables (see end of render)
 
     underwater = sum(1 for p in piles if (p["under"] or 0) < 0)
     unreal = sum((p["cur"] - p["wbe"]) * p.get("dep", p["shares"]) for p in piles if p["cur"])
@@ -956,15 +1193,18 @@ def render(c: dict) -> None:
     #    A live progress bar shows which ticker is pricing. ──
     sug: dict = {}              # per-stock suggestion (fixed-Δ mode)
     sugp: dict = {}             # per-pile suggestion (Auto mode — strike depends on orig/BE)
+    walls: dict = {}            # per-stock GEX call wall (resistance ceiling)
     if priced:
         # Price ONLY when the committed settings are new. A plain rerun (changing Δ, Max AOR,
         # expiry, layout or Scope without pressing ▶ Go) reuses the stored prices — no chain pull,
         # no progress bar, no freeze. ▶ Go / ↻ Refresh clear the store above and force a fresh pull.
-        sig = (eff_dsel, int(dte_target), int(max_aor), int(min_aor), bool(cboe_only))
+        sig = (eff_dsel, int(dte_target), int(max_aor), int(min_aor), bool(cboe_only), eff_batch)
         store = st.session_state.get("rec_priced")
         if store and store.get("sig") == sig:
             sug, sugp = store["sug"], store["sugp"]
+            walls = store.get("walls", {})
         else:
+            walls: dict = {}
             stocks = sorted({p["stock"] for p in piles})
             _bar = st.progress(0.0, text=f"Pulling option chains… 0/{len(stocks)}")
             if auto:
@@ -976,15 +1216,30 @@ def render(c: dict) -> None:
                     sugp[(p["stock"], p["acct"], p["cc_exp"])] = _auto_pick(
                         cand_cache.get(p["stock"], []), p["wstrike"], p["wbe"], min_aor, max_aor)
             else:
+                # orig assigned strike per stock (min across its piles) → lets the Δ-picker lift the
+                # AOR cap once a suggested strike reaches full recovery (see _cc_suggest `orig`).
+                orig_by_stock: dict = {}
+                for p in piles:
+                    w = p.get("wstrike") or 0.0
+                    if w > 0:
+                        orig_by_stock[p["stock"]] = min(orig_by_stock.get(p["stock"], 9e9), w)
                 for i, s in enumerate(stocks, 1):
                     _bar.progress(i / len(stocks), text=f"Pricing {s} … {i}/{len(stocks)}")
                     sug[s] = _cc_suggest(s, cur_by_stock.get(s, 0.0), target_delta, dte_target, max_aor,
-                                         cboe_first=cboe_only, use_mid=use_mid)
+                                         cboe_first=cboe_only, use_mid=use_mid,
+                                         orig=orig_by_stock.get(s, 0.0))
+            # GEX call wall per stock (resistance ceiling) — reuses the Price Wall engine on a full chain.
+            for i, s in enumerate(stocks, 1):
+                _bar.progress(i / len(stocks), text=f"Call walls … {i}/{len(stocks)}")
+                walls[s] = _call_wall(s, int(dte_target) + 14, cboe_first=cboe_only)
             _bar.empty()
-            st.session_state["rec_priced"] = {"sig": sig, "sug": sug, "sugp": sugp}
+            st.session_state["rec_priced"] = {"sig": sig, "sug": sug, "sugp": sugp, "walls": walls}
 
     def pick(p):                 # one accessor for both modes (None until priced)
         return sugp.get((p["stock"], p["acct"], p["cc_exp"])) if auto else sug.get(p["stock"])
+
+    def wall(p):                 # GEX call wall (resistance ceiling) for this name, or None
+        return walls.get(p["stock"])
 
     def _reserve(p):             # capital locked = the price the shares actually LEAVE at × qty
         sh = p.get("dep", p["shares"])
@@ -995,5 +1250,26 @@ def render(c: dict) -> None:
             return s["strike"] * sh
         return p["cur"] * sh                          # OTM new CC → shares still held at current value
 
-    _recovery_display(c, piles, pick, _reserve, priced, auto, layout, wlabel,
+    # ── PDF export (only once priced) — the covered-call plan, per-expiry, as a printable sheet.
+    #    Placed UP HERE under the controls (not buried below the tables) so it's easy to find. ──
+    if priced:
+        _mode_lbl = f"Auto ≥{int(min_aor)}% AOR" if auto else f"{int(target_delta * 100)}Δ"
+        if max_aor:
+            _mode_lbl += f" · cap {int(max_aor)}%"
+        _pc, _ = st.columns([1, 3])
+        with _pc:
+            try:
+                st.download_button(
+                    "⬇ Download PDF", type="primary", use_container_width=True,
+                    data=_recovery_pdf(piles, pick, _reserve, wlabel, _mode_lbl, pricing),
+                    file_name=f"JP_Recovery_CoveredCalls_{date.today():%Y-%m-%d}.pdf",
+                    mime="application/pdf",
+                    help="The covered-call plan (economics + each expiry batch) as a landscape PDF.")
+            except Exception as e:
+                st.caption(f"PDF n/a: {e}")
+
+    _recovery_display(c, piles, pick, _reserve, wall, priced, auto, layout, wlabel,
                       target_delta, min_aor, max_aor, unreal)
+
+    _qty_editor(c, piles)        # editable per-pile deploy quantity — BELOW the result table (Jigar)
+    _recovery_rules(c)           # "how this tool picks the strike" explainer — last

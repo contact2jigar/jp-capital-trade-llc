@@ -85,9 +85,11 @@ def _load_chain_cboe(ticker: str, max_dte: int) -> pd.DataFrame | None:
     delta/IV/OI/bid/ask, so no Black-Scholes estimate is needed. Mirrors the iPhone
     app's CBOE fallback (cdn.cboe.com delayed_quotes)."""
     sym = ticker.strip().upper()
-    url = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{sym}.json"
+    # cdn.cboe.com now 403s (Nov 2026 migration); cdn-api.cboe.com + Referer is the live host.
+    url = f"https://cdn-api.cboe.com/api/global/delayed_quotes/options/{sym}.json"
     try:
-        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0",
+                                          "Referer": "https://www.cboe.com/"}, timeout=20)
         if resp.status_code != 200:
             return None
         obj = resp.json()

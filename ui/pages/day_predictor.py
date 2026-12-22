@@ -5,7 +5,8 @@ Mirrors the iPhone app:
     (room to the 40% breaker cap + cash above the vault; FROZEN when over).
   • Estimated day impact — each held ticker's extended-hours / today move pulled
     live from RH, propagated through your real positions. Deltas are transparent
-    estimates (CSP from moneyness · LEAP 0.70 · owned shares full). Not a direction
+    estimates (CSP & LEAP from moneyness — an OTM call counts little until it nears
+    its strike · owned shares full). Not a direction
     call — it propagates the OBSERVED move through the book.
 """
 
@@ -45,7 +46,12 @@ def _exposure(opt: str, qty: float, cur: float, strike: float, invest: str):
     # LEAPs carry Opt Typ "LEAP" (not "CALL") and an ordinary Invest Type — detect BOTH, or a
     # long deep-ITM LEAP falls through and is counted as ~1 share (invisible in the day impact).
     if opt == "LEAP" or "LEAP" in (invest or "").upper():
-        return 0.70 * 100 * qty, "LEAP", 0.70          # Δ0.70 flip doctrine (long deep-ITM call)
+        # Long call — infer delta from moneyness (cur vs strike) instead of a flat Δ0.70, so one rule
+        # covers BOTH kinds: a deep-ITM flip LEAP ≈ .85-.95, an OTM 40Δ risk-reversal call ≈ .30-.45
+        # that barely counts until price climbs toward its strike. ATM .50 · ~10% ITM .80 · ~10% OTM .20.
+        cushion = (cur - strike) / cur if (cur and strike) else None
+        d = min(0.95, max(0.05, 0.5 + 3 * cushion)) if cushion is not None else 0.70
+        return d * 100 * qty, "LEAP", d
     if opt == "PUT":                                   # short CSP → +delta exposure
         cushion = (cur - strike) / cur if cur else 0.0
         d = min(0.97, max(0.03, 0.5 - 3 * cushion))    # ATM .50 · ~5% OTM .35 · ~10% OTM .20

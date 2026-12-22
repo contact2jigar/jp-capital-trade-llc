@@ -130,6 +130,91 @@ def recoveryportfolio() -> pd.DataFrame:
     return read_grid(_sheet.gid("recoveryportfolio"))
 
 
+def recovery_avg_cost() -> dict:
+    """{(STOCK, ACCT): avg_cost} from the RecoveryPortfolio tab (col D = AvgCost = Fidelity average
+    cost basis), keyed for joining into the Income Planner / Projection positions tables."""
+    try:
+        g = recoveryportfolio()
+    except Exception:
+        return {}
+    out: dict = {}
+    for _, r in g.iterrows():
+        acct = str(r[0]).strip().upper()
+        stock = str(r[1]).strip().upper()
+        if not stock or stock in ("STOCK", "CASH", "OPTIONS"):
+            continue
+        try:
+            avg = float(str(r[3]).replace("$", "").replace(",", "").strip())
+        except (ValueError, IndexError):
+            avg = 0.0
+        if avg > 0:
+            out[(stock, acct)] = avg
+    return out
+
+
+def recovery_account_now() -> dict:
+    """{ACCT_UPPER: current total value} from the RecoveryPortfolio tab — sums NowVal (col F)
+    across every row of an account, holdings + CASH + OPTIONS. Mirrors the iPhone Projection's
+    per-account `acctNow` so Rollover IRA / Roth IRA / Individual-TOD come from the SAME actuals
+    (replaces the old 'Other cash' guess)."""
+    try:
+        g = recoveryportfolio()
+    except Exception:
+        return {}
+    out: dict = {}
+    for _, r in g.iterrows():
+        acct = str(r[0]).strip().upper()
+        if not acct or acct == "ACCOUNT":
+            continue
+        try:
+            nowval = float(str(r[5]).replace("$", "").replace(",", "").strip())
+        except (ValueError, IndexError):
+            nowval = 0.0
+        out[acct] = out.get(acct, 0.0) + nowval
+    return out
+
+
+def assignment_strike() -> dict:
+    """{(STOCK, ACCT): weighted-avg PUT-assignment strike} — the price you were PUT the shares at,
+    from the TradeLog 'Assinged' PUT rows. The "original" strike the current position started from."""
+    try:
+        df = tradelog()
+    except Exception:
+        return {}
+    if df is None or df.empty:
+        return {}
+    cols = {str(c).strip(): c for c in df.columns}
+
+    def cell(row, name):
+        col = cols.get(name)
+        return row[col] if col is not None else ""
+
+    def num(s):
+        try:
+            return float(str(s).replace("$", "").replace(",", "").strip())
+        except ValueError:
+            return 0.0
+
+    lots: dict = {}
+    for _, row in df.iterrows():
+        if not str(cell(row, "Status")).upper().startswith("ASSI"):
+            continue
+        if "PUT" not in str(cell(row, "Opt Typ")).upper():
+            continue
+        stock = str(cell(row, "Stock")).strip().upper()
+        acct = str(cell(row, "Account")).strip().upper()
+        k = num(cell(row, "Strike Price"))
+        q = num(cell(row, "Qty"))
+        if stock and acct and k > 0 and q > 0:
+            lots.setdefault((stock, acct), []).append((k, q))
+    out: dict = {}
+    for key, ll in lots.items():
+        sh = sum(q for _, q in ll)
+        if sh > 0:
+            out[key] = sum(k * q for k, q in ll) / sh
+    return out
+
+
 @cached(TTL["gsheet"])
 def _read_grid_by_name_cached(sheet_name: str) -> pd.DataFrame:
     import csv
@@ -207,10 +292,13 @@ def monitor_externals() -> dict:
     # until the sheet is migrated to the Z=key / AA=value layout.
     out["ath_ira"] = kv_num("ath ira") or num(cell(3, 25)) or 0.0      # else legacy Z4
     out["ath_llc"] = kv_num("ath llc") or num(cell(4, 25)) or 0.0      # else legacy Z5
+    out["grand_ath"] = kv_num("grand ath", "ath grand", "ath total") or 0.0   # whole-portfolio all-time high
     out["ytd_ira"] = kv_num("ytd start ira", "ytd ira", "start ira") or 0.0
     out["ytd_llc"] = kv_num("ytd start llc", "ytd llc", "start llc") or 0.0
     out["ytd_rollover"] = kv_num("ytd start rollover", "ytd rollover") or 0.0
     out["ytd_roth"] = kv_num("ytd start roth", "ytd roth") or 0.0
+    out["ath_rollover"] = kv_num("ath rollover", "rollover ath") or 0.0   # optional: add cell to light up "% from ATH"
+    out["ath_roth"] = kv_num("ath roth", "roth ath") or 0.0
     out["cur_rollover"] = kv_num("current rollover", "rollover current", "cur rollover") or 0.0
     out["cur_roth"] = kv_num("current roth", "roth current", "cur roth") or 0.0
     out["roll_spy"] = kv_num("rollover spy shares", "rollover spy", "roll spy shares") or 0.0
@@ -220,6 +308,9 @@ def monitor_externals() -> dict:
     # figures) instead of the sum of the tracked accounts, which are estimates.
     out["ytd_start_total"] = kv_num("ytd start total", "total jan 1", "start total", "ytd total") or 0.0
     out["cur_total"] = kv_num("current total", "total now", "cur total", "all accounts") or 0.0
+    # Rollover Monitor ladder triggers — optional Config cells; code falls back to 7 / 20 if absent.
+    out["rotation_trigger_pct"] = kv_num("rotation trigger", "rotation trigger %", "qqq trigger", "qqq drawdown trigger") or 0.0
+    out["step_up_pct"] = kv_num("step-up trigger", "step up trigger", "step-up trigger %", "stock trigger", "stock gain trigger") or 0.0
     out["vix"] = num(cell(2, 29))                 # AD3
     out["vix_chg"] = num(cell(3, 29))             # AD4
     trend = cell(7, 29)                            # AD8

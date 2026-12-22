@@ -44,11 +44,19 @@ def pl_rollup(df: pd.DataFrame, date_col: str,
     # P/L event — so the sheet's P/L pivot excludes it and so do we.
     bs = d.get("B / S", "").astype(str).str.strip().str.upper()
     d = d[bs != "B"]
+    # Week = MONDAY-START trading week, numbered sequentially within each month (W1, W2, …).
+    # Not calendar (day-1)//7 — that split a Monday open (e.g. Mon Dec 7) into the prior bucket,
+    # so the drill's weeks disagreed with the Goals card's WK (which is Monday-start). We take each
+    # row's Monday, then dense-rank the Mondays inside its (year, month) so they line up.
+    _dt = d["_dt"]
+    _mon = (_dt - pd.to_timedelta(_dt.dt.weekday, unit="D")).dt.normalize()
+    _wk = _mon.groupby(_dt.dt.year * 100 + _dt.dt.month).transform(
+        lambda s: s.rank(method="dense")).astype(int)
     out = pd.DataFrame({
         "Year": d["_dt"].dt.year,
         "Month": d["_dt"].dt.strftime("%b"),
         "_m": d["_dt"].dt.month,
-        "Week": "W" + (((d["_dt"].dt.day - 1) // 7 + 1).astype(int).astype(str)),
+        "Week": "W" + _wk.astype(str),
         "Account": d.get("Account", "").astype(str).str.strip(),
         "Stock": d.get("Stock", "").astype(str).str.strip().str.upper(),
         "P/L": d.get(pl_col, 0).map(_money),

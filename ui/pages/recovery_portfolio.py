@@ -27,6 +27,7 @@ import streamlit as st
 from services import rh, gsheet
 from ui import state
 from ui.pages.recovery import _num, _money, _tint
+from ui.pages.stock_scope import ticker_signals, signals_html, signals_header_html
 from ui.rules_card import rules_card
 
 # Friendly labels for the known accounts (numbers from the real Fidelity export).
@@ -167,9 +168,9 @@ def _roll(acct: dict) -> dict:
 
 
 def _tradelog_basis() -> dict:
-    """{(STOCK, ACCT): break_even_per_share} from the TradeLog PUT-assignment rows —
-    break-even = assignment strike − premium collected, weighted by qty. Same source the
-    Recovery TOOL uses for its basis. Fills the Fidelity CSV's missing cost basis (e.g. TSLA '--')."""
+    """{(STOCK, ACCT): (break_even_per_share, assign_avg_per_share)} from the TradeLog PUT-assignment
+    rows — break-even = weighted (strike − premium); assign = weighted raw assignment strike (the price
+    you were PUT the shares at). Same source the Recovery TOOL uses (BREAK EVEN + ORIG STRIKE)."""
     try:
         df = gsheet.tradelog()
     except Exception:
@@ -199,31 +200,160 @@ def _tradelog_basis() -> dict:
     for key, ll in lots.items():
         sh = sum(q for _, _, q in ll)
         if sh > 0:
-            out[key] = sum((k - pm) * q for k, pm, q in ll) / sh   # weighted break-even / share
+            be = sum((k - pm) * q for k, pm, q in ll) / sh        # weighted break-even / share
+            assign = sum(k * q for k, _, q in ll) / sh            # weighted raw assignment strike / share
+            out[key] = (be, assign)
+    return out
+
+
+def _tradelog_cc_strikes() -> dict:
+    """{(STOCK, ACCT): [(strike, contracts), ...]} — the CURRENT open short covered-call strikes from the
+    TradeLog (Status OPEN, Opt Typ CALL, sold B/S='S' so long hedge calls / LEAPs drop out). This is the
+    price the shares would actually be CALLED AWAY at today — the Current Strike column + the If Called math.
+    A name can have several (a laddered CC across strikes/expiries)."""
+    try:
+        df = gsheet.tradelog()
+    except Exception:
+        return {}
+    if df is None or df.empty:
+        return {}
+    cols = {str(col).strip(): col for col in df.columns}
+
+    def cell(row, name):
+        col = cols.get(name)
+        return row[col] if col is not None else ""
+
+    out: dict = {}
+    for _, row in df.iterrows():
+        if not str(cell(row, "Status")).upper().startswith("OPEN"):
+            continue
+        if str(cell(row, "Opt Typ")).strip().upper() != "CALL":
+            continue
+        if str(cell(row, "B / S")).strip().upper() == "B":          # long call (hedge) → not a covered call
+            continue
+        stock = str(cell(row, "Stock")).strip().upper()
+        acct = str(cell(row, "Account")).strip().upper()
+        k = _num(cell(row, "Strike Price"))
+        q = _num(cell(row, "Qty"))
+        if stock and acct and k > 0 and q > 0:
+            out.setdefault((stock, acct), []).append((k, q))
+    return out
+
+
+def _parse_date(s):
+    """TradeLog dates are M/D/YY or M/D/YYYY. → datetime.date, or None."""
+    import datetime
+    s = str(s).strip()
+    if not s or s.lower() == "nan":
+        return None
+    for fmt in ("%m/%d/%y", "%m/%d/%Y"):
+        try:
+            return datetime.datetime.strptime(s, fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def _tradelog_premium(lots_map: dict) -> dict:
+    """{(STOCK, ACCT): premium_$ collected AFTER the assignment(s) that make up the CURRENT shares}.
+    Jigar's rule (Nov 23): look back only as many of the MOST-RECENT assignments as you hold lots now
+    — 2 lots → the last 2 assignments, 1 lot → only the last — then sum SELL premium (B/S='S', so bought
+    LEAPs/hedges drop out) with Open Date on/after that anchor date. Init Prem × Qty × 100 (Trade-History
+    convention). Only names with a TradeLog PUT assignment get a number; the rest show '—'. DISPLAY ONLY —
+    never feeds the recovery math; it's "how much the CCs have paid me since I got stuck with these shares."""
+    try:
+        df = gsheet.tradelog()
+    except Exception:
+        return {}
+    if df is None or df.empty:
+        return {}
+    cols = {str(col).strip(): col for col in df.columns}
+
+    def cell(row, name):
+        col = cols.get(name)
+        return row[col] if col is not None else ""
+
+    # pass 1 — collect each (stock, acct)'s PUT-assignment events: (date, contracts)
+    events: dict = {}
+    for _, row in df.iterrows():
+        if not str(cell(row, "Status")).upper().startswith("ASSI"):
+            continue
+        if "PUT" not in str(cell(row, "Opt Typ")).upper():
+            continue
+        stock = str(cell(row, "Stock")).strip().upper()
+        acct = str(cell(row, "Account")).strip().upper()
+        if not stock or not acct:
+            continue
+        d = _parse_date(cell(row, "Close Date")) or _parse_date(cell(row, "Exp Date")) or _parse_date(cell(row, "Open Date"))
+        if d is None:
+            continue
+        events.setdefault((stock, acct), []).append((d, _num(cell(row, "Qty"))))
+
+    # anchor = date of the oldest assignment still part of the current holding (walk newest→oldest
+    # until the accumulated contracts cover the lots held now; if assignments < lots, oldest wins)
+    anchor: dict = {}
+    for key, evs in events.items():
+        evs = sorted((e for e in evs if e[0]), key=lambda e: e[0], reverse=True)
+        if not evs:
+            continue
+        need = max(1, int(round(lots_map.get(key, 1))))
+        cum = 0.0
+        a = evs[-1][0]
+        for d, q in evs:
+            a = d
+            cum += q
+            if cum >= need:
+                break
+        anchor[key] = a
+
+    # pass 2 — SELL premium collected on/after the anchor date
+    out: dict = {}
+    for _, row in df.iterrows():
+        if str(cell(row, "B / S")).strip().upper() != "S":
+            continue
+        key = (str(cell(row, "Stock")).strip().upper(), str(cell(row, "Account")).strip().upper())
+        a = anchor.get(key)
+        if a is None:
+            continue
+        od = _parse_date(cell(row, "Open Date"))
+        if od is None or od < a:
+            continue
+        prem = _num(cell(row, "Init Prem")) * _num(cell(row, "Qty")) * 100
+        if prem > 0:
+            out[key] = out.get(key, 0.0) + prem
     return out
 
 
 def _fill_missing_basis(accts: dict) -> int:
-    """For holdings Fidelity gave no cost basis (no_cost, e.g. TSLA), fall back to the TradeLog
-    break-even. Rows with no TradeLog assignment stay no_cost (shown as N/A). Returns count filled."""
+    """Attach the raw assignment price (r['assign']) to EVERY row that has a TradeLog assignment, and
+    for holdings Fidelity gave no cost basis (no_cost, e.g. TSLA) fall back to the TradeLog break-even
+    for the Avg Cost. Rows with no TradeLog assignment keep assign=None. Returns count of basis-fills."""
     bmap = _tradelog_basis()
-    if not bmap:
+    lots_map = {(r["stock"].upper(), rec["label"].upper()): r["qty"] / 100.0   # current lots held per name
+                for rec in accts.values() for r in rec["shares"]}
+    pmap = _tradelog_premium(lots_map)                   # premium collected AFTER the current lots' assignment(s)
+    ccmap = _tradelog_cc_strikes()                       # current open covered-call strikes → Current Strike / If Called
+    if not bmap and not pmap and not ccmap:
         return 0
     n = 0
     for rec in accts.values():
         acct = rec["label"].upper()
         for r in rec["shares"]:
-            if not r.get("no_cost"):
-                continue
-            be_px = bmap.get((r["stock"].upper(), acct))
-            if be_px and be_px > 0:
-                r["avg"] = be_px
-                r["be"] = be_px * r["qty"]
-                r["gap"] = r["be"] - r["now"]
-                r["gap_pct"] = (be_px / r["now_px"] - 1) * 100 if r["now_px"] else 0.0
-                r.pop("no_cost", None)
-                r["basis_src"] = "TL"                    # break-even came from the TradeLog, not Fidelity
-                n += 1
+            r["prem_collected"] = pmap.get((r["stock"].upper(), acct), 0.0)
+            r["cc_strikes"] = ccmap.get((r["stock"].upper(), acct), [])
+            tl = bmap.get((r["stock"].upper(), acct))
+            if tl:
+                r["assign"] = tl[1]                      # raw assignment price → the Assign $ column (all rows)
+            if r.get("no_cost") and tl:
+                be_px = tl[0]
+                if be_px > 0:
+                    r["avg"] = be_px
+                    r["be"] = be_px * r["qty"]
+                    r["gap"] = r["be"] - r["now"]
+                    r["gap_pct"] = (be_px / r["now_px"] - 1) * 100 if r["now_px"] else 0.0
+                    r.pop("no_cost", None)
+                    r["basis_src"] = "TL"                # break-even came from the TradeLog, not Fidelity
+                    n += 1
     return n
 
 
@@ -240,21 +370,28 @@ def _ordered(accts: dict) -> list:
     return sorted(shown, key=key)
 
 
-def _sheet_tsv(sections) -> str:
+def _sheet_tsv(sections, ath_map=None) -> str:
     """Tab-separated rows for the manual bridge: paste into a 'RecoveryPortfolio' sheet tab,
     which the iPhone reads. One row per stock holding, plus a CASH and an OPTIONS row per
     account (NowVal = AtAvgVal for those, since only stocks recover) so the iPhone can sum
-    every row and still tie each account's portfolio total to Fidelity."""
-    lines = ["Account\tStock\tShares\tAvgCost\tNowPx\tNowVal\tAtAvgVal"]
+    every row and still tie each account's portfolio total to Fidelity.
+    Col I = ATH (account all-time high, repeated on each stock row; only IRA & LLC have one).
+    Col J = PremCollected (total option premium ever collected on that ticker — display only)."""
+    ath_map = ath_map or {}
+    lines = ["Account\tStock\tShares\tAvgCost\tNowPx\tNowVal\tAtAvgVal\tAssignCost\tATH\tPremCollected"]
     for _num_, rec, _R in sections:
         label = rec["label"]
+        ath = ath_map.get(label, 0.0)
+        ath_s = f"{ath:.2f}" if ath > 0 else ""
         for r in rec["shares"]:
+            assign = f"{r['assign']:.4f}" if r.get("assign") else ""   # col H = raw assignment price (TradeLog)
+            prem = f"{r['prem_collected']:.2f}" if r.get("prem_collected") else ""   # col J = premium collected
             lines.append(f"{label}\t{r['stock']}\t{r['qty']:g}\t{r['avg']:.4f}\t"
-                         f"{r['now_px']:.4f}\t{r['now']:.2f}\t{r['be']:.2f}")
+                         f"{r['now_px']:.4f}\t{r['now']:.2f}\t{r['be']:.2f}\t{assign}\t{ath_s}\t{prem}")
         if abs(rec["cash"]) > 0.005:
-            lines.append(f"{label}\tCASH\t\t\t\t{rec['cash']:.2f}\t{rec['cash']:.2f}")
+            lines.append(f"{label}\tCASH\t\t\t\t{rec['cash']:.2f}\t{rec['cash']:.2f}\t\t\t")
         if abs(rec["opt"]) > 0.005:
-            lines.append(f"{label}\tOPTIONS\t\t\t\t{rec['opt']:.2f}\t{rec['opt']:.2f}")
+            lines.append(f"{label}\tOPTIONS\t\t\t\t{rec['opt']:.2f}\t{rec['opt']:.2f}\t\t\t")
     return "\n".join(lines)
 
 
@@ -269,9 +406,11 @@ def _tile(c, label, value, color=None, sub=""):
             f"font-variant-numeric:tabular-nums'>{value}</div>{subh}</div>")
 
 
-def _summary_table(c, sections):
-    """One row per account — the at-a-glance breakup under the hero."""
-    cols = [("Account", "left"), ("Holdings", "center"), ("Portfolio Now", "right"),
+def _summary_table(c, sections, ath_map=None):
+    """One row per account — the at-a-glance breakup under the hero. ATH column (Nov 23) shows each
+    account's all-time high (only IRA & LLC are ratchet-tracked in the sheet) with its drawdown-from-peak."""
+    ath_map = ath_map or {}
+    cols = [("Account", "left"), ("Holdings", "center"), ("Portfolio Now", "right"), ("ATH", "right"),
             ("If Recovered", "right"), ("Recovery Needed", "right"), ("Stocks ↑", "right")]
     head = "".join(
         f"<th style='background:{c['raised']};color:{c['text']};border:1px solid {c['border']};"
@@ -289,11 +428,19 @@ def _summary_table(c, sections):
         gcol = c["neg"] if up else c["pos"]
         gap_s = _money(R["recovery"]) if up else "✓ whole"
         climb = f"+{R['recovery']/R['s_now']*100:.1f}%" if (up and R["s_now"]) else "—"
+        ath = ath_map.get(rec["label"], 0.0)
+        if ath > 0:
+            dd = (R["port_now"] / ath - 1) * 100            # drawdown from the account's peak
+            ath_cell = (f"<td style='{base}text-align:right;font-variant-numeric:tabular-nums;'>{_money(ath)}"
+                        f"<div style='font-size:10px;font-weight:700;color:{c['neg'] if dd<0 else c['pos']};'>{dd:+.1f}%</div></td>")
+        else:
+            ath_cell = f"<td style='{base}text-align:right;color:{c['muted']};'>—</td>"
         body += (
             f"<tr style='background:{c['panel']}'>"
             f"<td style='{base}font-weight:800;'>{dot}{rec['label']}</td>"
             f"<td style='{base}text-align:center;color:{c['muted']};'>{R['n']}</td>"
             f"<td style='{base}text-align:right;font-variant-numeric:tabular-nums;font-weight:700;'>{_money(R['port_now'])}</td>"
+            f"{ath_cell}"
             f"<td style='{base}text-align:right;font-variant-numeric:tabular-nums;color:{c['accent']};'>{_money(R['port_rec'])}</td>"
             f"<td style='{base}text-align:right;font-variant-numeric:tabular-nums;font-weight:700;color:{gcol};'>{gap_s}</td>"
             f"<td style='{base}text-align:right;font-variant-numeric:tabular-nums;color:{gcol};'>{climb}</td>"
@@ -305,6 +452,7 @@ def _summary_table(c, sections):
         f"<td style='{tb}'>TOTAL</td>"
         f"<td style='{tb}text-align:center;'>{sum(R['n'] for _,_,R in sections)}</td>"
         f"<td style='{tb}text-align:right;font-variant-numeric:tabular-nums;'>{_money(t_now)}</td>"
+        f"<td style='{tb}text-align:right;color:{c['muted']};' title='ATH ratchet-tracked for IRA & LLC only'>—</td>"
         f"<td style='{tb}text-align:right;font-variant-numeric:tabular-nums;color:{c['accent']};'>{_money(t_rec)}</td>"
         f"<td style='{tb}text-align:right;font-variant-numeric:tabular-nums;color:{c['neg'] if t_gap>0 else c['pos']};'>{_money(t_gap)}</td>"
         f"<td style='{tb}text-align:right;font-variant-numeric:tabular-nums;color:{c['neg'] if t_gap>0 else c['pos']};'>{tclimb}</td>"
@@ -314,65 +462,278 @@ def _summary_table(c, sections):
             f"<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>")
 
 
+def _cc_strike_wavg(r):
+    """Weighted-average current covered-call strike for a holding (blended across a laddered CC), and the
+    exact 'if called' share P&L over the covered contracts. Returns (wavg_strike, called_pl, covered_shares)
+    or (None, None, 0) when there's no open covered call on the name."""
+    ccs = r.get("cc_strikes") or []
+    if not ccs:
+        return None, None, 0
+    qsum = sum(q for _, q in ccs)
+    if qsum <= 0:
+        return None, None, 0
+    wavg = sum(k * q for k, q in ccs) / qsum
+    covered = qsum * 100
+    avg = r.get("avg") or 0.0
+    # Exact: sum over each lot (strike − avg) × contracts × 100 (laddered-aware); equals (wavg − avg)×covered.
+    pl = sum((k - avg) * q * 100 for k, q in ccs) if avg else None
+    return wavg, pl, covered
+
+
 def _acct_table(c, rows):
-    cols = [("Stock", "left"), ("Shares", "center"), ("Avg Cost", "right"),
-            ("Now Px", "right"), ("Now $", "right"), ("At Avg $", "right"),
-            ("Recovery $", "right"), ("↑ Needed", "right")]
+    # Column order (Jigar Dec 17): Stock · Avg Cost · Now Px · Current Strike · Assign $ · Shares · Recovery $ ·
+    #   If Called · Now $ · At Avg $ · ↑ Needed · Prem Collected · signals.
+    # Current Strike = live open covered-call strike (where shares get CALLED today) — NOT Assign $ (the price you
+    #   were PUT the shares at). If Called = (Current Strike − Avg Cost) × covered shares, + or −, red when a loss.
+    # Prem Collected = total option premium ever collected on the ticker — DISPLAY ONLY, never in the recovery math.
+    cols = [("Stock", "left"), ("Avg Cost", "right"), ("Now Px", "right"), ("Current Strike", "right"),
+            ("Assign $", "right"), ("Shares", "center"), ("Recovery $", "right"), ("If Called", "right"),
+            ("Now $", "right"), ("At Avg $", "right"), ("↑ Needed", "right"), ("Prem Collected", "right"),
+            (signals_header_html(c), "left")]
     head = "".join(
         f"<th style='position:sticky;top:0;background:{c['raised']};color:{c['text']};"
         f"border:1px solid {c['border']};padding:7px 9px;text-align:{al};font-weight:700;"
         f"font-size:11px;white-space:nowrap;'>{h}</th>" for h, al in cols)
     base = f"border:1px solid {c['border']};padding:6px 9px;color:{c['text']};white-space:nowrap;"
+    num = f"{base}text-align:right;font-variant-numeric:tabular-nums;"
+
+    def assign_s(r):                                    # raw PUT-assignment price (TradeLog), — when not assigned
+        return f"${r['assign']:,.2f}" if r.get("assign") else "—"
+
+    def strike_cell(r):                                 # CURRENT open covered-call strike (blended if laddered)
+        wavg, _, covered = _cc_strike_wavg(r)
+        if wavg is None:
+            return f"<td style='{num}color:{c['muted']};' title='no open covered call on this name'>—</td>"
+        ccs = r.get("cc_strikes") or []
+        distinct = sorted({k for k, _ in ccs})
+        held = r.get("qty", 0)
+        cov_note = "" if covered >= held else f" · {int(covered)} of {int(held)} sh covered"
+        laddr = (f"<span style='font-size:9px;color:{c['muted']};'> ·{len(distinct)}</span>"
+                 if len(distinct) > 1 else "")
+        tip = "covered-call strike" + (
+            " — blended " + " / ".join(f"${k:,.2f}×{int(q)}" for k, q in ccs) if len(distinct) > 1 else "") + cov_note
+        return f"<td style='{num}font-weight:700;' title='{tip}'>${wavg:,.2f}{laddr}</td>"
+
+    def called_cell(r):
+        # Gain/loss LOCKED IN if the shares are called away at your CURRENT covered-call strike:
+        # (strike − avg) × covered shares. Green when the strike is at/above cost, RED when below (a real loss).
+        _, pl, _ = _cc_strike_wavg(r)
+        if pl is None or r.get("no_cost") or not r.get("avg"):
+            return f"<td style='{num}color:{c['muted']};'>—</td>"
+        col = c["pos"] if pl >= 0 else c["neg"]
+        val = ("+" + _money(pl)) if pl >= 0 else _money(pl)
+        wavg, _, _ = _cc_strike_wavg(r)
+        tip = f"Called at ${wavg:,.2f} vs ${r['avg']:,.2f} avg → {val} on the shares"
+        return f"<td style='{num}font-weight:700;color:{col};' title='{tip}'>{val}</td>"
+
+    def prem_cell(r):                                   # total premium collected on this ticker — display only
+        p = r.get("prem_collected", 0.0)
+        val = f"+{_money(p)}" if p else "—"
+        col = c["pos"] if p else c["muted"]
+        return f"<td style='{num}color:{col};' title='SELL premium collected since the assignment(s) that make up the shares you hold now (last N assignments for N lots) — not used in recovery math'>{val}</td>"
+
     body = ""
-    t_now = t_be = t_gap = 0.0
+    t_now = t_be = t_gap = t_prem = t_called = 0.0
     for r in rows:
-        t_now += r["now"]; t_be += r["be"]; t_gap += r["gap"]
-        if r.get("no_cost"):                           # Fidelity gave no cost basis → show, but no recovery math
+        t_now += r["now"]; t_be += r["be"]; t_gap += r["gap"]; t_prem += r.get("prem_collected", 0.0)
+        _, _pl, _ = _cc_strike_wavg(r)
+        if _pl is not None and not r.get("no_cost"):
+            t_called += _pl
+        if r.get("no_cost"):                           # Fidelity gave no cost basis + no TradeLog → show, no recovery math
             body += (
                 f"<tr style='background:{c['panel']}'>"
                 f"<td style='{base}font-weight:800;'>{r['stock']}</td>"
-                f"<td style='{base}text-align:center;'>{r['qty']:g}</td>"
                 f"<td style='{base}text-align:right;color:{c['muted']};'>N/A</td>"
-                f"<td style='{base}text-align:right;font-variant-numeric:tabular-nums;color:{c['muted']};'>${r['now_px']:,.2f}</td>"
-                f"<td style='{base}text-align:right;font-variant-numeric:tabular-nums;'>{_money(r['now'])}</td>"
+                f"<td style='{num}color:{c['muted']};'>${r['now_px']:,.2f}</td>"
+                f"{strike_cell(r)}"
+                f"<td style='{num}color:{c['muted']};'>{assign_s(r)}</td>"
+                f"<td style='{base}text-align:center;'>{r['qty']:g}</td>"
                 f"<td style='{base}text-align:right;color:{c['muted']};'>—</td>"
-                f"<td style='{base}text-align:right;color:{c['muted']};'>cost N/A</td>"
+                f"{called_cell(r)}"
+                f"<td style='{num}'>{_money(r['now'])}</td>"
                 f"<td style='{base}text-align:right;color:{c['muted']};'>—</td>"
+                f"<td style='{base}text-align:right;color:{c['muted']};'>—</td>"
+                f"{prem_cell(r)}"
+                f"<td style='{base}'>{signals_html(c, ticker_signals(r['stock']))}</td>"
                 f"</tr>")
             continue
         under = r["gap"] > 0
         gcol = c["neg"] if under else c["pos"]
         gap_s = _money(r["gap"]) if under else "✓ above"
-        pct_s = f"+{r['gap_pct']:.0f}%" if under else f"{r['gap_pct']:.0f}%"
+        # Above break-even: show the cushion as "▲X% up", never a bare "−10%" that reads as a loss.
+        pct_s = f"+{r['gap_pct']:.0f}%" if under else f"▲{abs(r['gap_pct']):.0f}% up"
         avg_mark = (f" <span style='font-size:9px;font-weight:800;color:{c['muted']};' "
                     f"title='break-even from TradeLog (strike − premium); Fidelity had no cost basis'>TL</span>"
                     if r.get("basis_src") == "TL" else "")
         body += (
             f"<tr style='background:{c['panel']}'>"
             f"<td style='{base}font-weight:800;'>{r['stock']}</td>"
+            f"<td style='{num}'>${r['avg']:,.2f}{avg_mark}</td>"
+            f"<td style='{num}color:{c['muted']};'>${r['now_px']:,.2f}</td>"
+            f"{strike_cell(r)}"
+            f"<td style='{num}color:{c['muted']};'>{assign_s(r)}</td>"
             f"<td style='{base}text-align:center;'>{r['qty']:g}</td>"
-            f"<td style='{base}text-align:right;font-variant-numeric:tabular-nums;'>${r['avg']:,.2f}{avg_mark}</td>"
-            f"<td style='{base}text-align:right;font-variant-numeric:tabular-nums;color:{c['muted']};'>${r['now_px']:,.2f}</td>"
-            f"<td style='{base}text-align:right;font-variant-numeric:tabular-nums;'>{_money(r['now'])}</td>"
-            f"<td style='{base}text-align:right;font-variant-numeric:tabular-nums;'>{_money(r['be'])}</td>"
-            f"<td style='{base}text-align:right;font-variant-numeric:tabular-nums;font-weight:700;color:{gcol};'>{gap_s}</td>"
-            f"<td style='{base}text-align:right;font-variant-numeric:tabular-nums;color:{gcol};'>{pct_s}</td>"
+            f"<td style='{num}font-weight:700;color:{gcol};'>{gap_s}</td>"
+            f"{called_cell(r)}"
+            f"<td style='{num}'>{_money(r['now'])}</td>"
+            f"<td style='{num}'>{_money(r['be'])}</td>"
+            f"<td style='{num}color:{gcol};'>{pct_s}</td>"
+            f"{prem_cell(r)}"
+            f"<td style='{base}'>{signals_html(c, ticker_signals(r['stock']))}</td>"
             f"</tr>")
     tb = f"border:1px solid {c['border']};padding:7px 9px;color:{c['text']};white-space:nowrap;font-weight:900;"
+    prem_tot = f"+{_money(t_prem)}" if t_prem else "—"
+    called_tot = ("+" + _money(t_called)) if t_called >= 0 else _money(t_called)
     body += (
         f"<tr style='background:{c['raised']}'>"
-        f"<td style='{tb}'>STOCKS</td><td style='{tb}'></td><td style='{tb}'></td><td style='{tb}'></td>"
+        f"<td style='{tb}'>STOCKS</td>"
+        f"<td style='{tb}'></td><td style='{tb}'></td><td style='{tb}'></td><td style='{tb}'></td><td style='{tb}'></td>"  # avg, now px, strike, assign, shares
+        f"<td style='{tb}text-align:right;font-variant-numeric:tabular-nums;color:{c['neg'] if t_gap>0 else c['pos']};'>{_money(t_gap)}</td>"
+        f"<td style='{tb}text-align:right;font-variant-numeric:tabular-nums;color:{c['pos'] if t_called>=0 else c['neg']};'>{called_tot}</td>"
         f"<td style='{tb}text-align:right;font-variant-numeric:tabular-nums;'>{_money(t_now)}</td>"
         f"<td style='{tb}text-align:right;font-variant-numeric:tabular-nums;'>{_money(t_be)}</td>"
-        f"<td style='{tb}text-align:right;font-variant-numeric:tabular-nums;color:{c['neg'] if t_gap>0 else c['pos']};'>{_money(t_gap)}</td>"
-        f"<td style='{tb}'></td></tr>")
+        f"<td style='{tb}'></td>"
+        f"<td style='{tb}text-align:right;font-variant-numeric:tabular-nums;color:{c['pos'] if t_prem else c['muted']};'>{prem_tot}</td>"
+        f"<td style='{tb}'></td>"  # signals
+        f"</tr>")
     return (f"<div style='overflow:auto;max-height:520px;border:1px solid {c['border']};border-radius:8px;margin-top:8px;'>"
             f"<table style='border-collapse:collapse;font-size:12.5px;width:100%;'>"
             f"<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>")
 
 
+def _report_pdf(sections, ath_map, g_now, g_rec, g_gap, climb, fname, ftime, nlive):
+    """Build the whole Recovery Portfolio screen as a native PDF (reportlab Platypus): three hero
+    tiles → account summary table (with ATH) → per-account detail for ALL accounts. Light theme for
+    print. Returns PDF bytes. Prem Collected is shown but (like on screen) never in the recovery math."""
+    from io import BytesIO
+    from reportlab.lib.pagesizes import letter, landscape
+    from reportlab.lib import colors as rc
+    from reportlab.lib.units import inch
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+
+    POS = rc.HexColor("#1a7f37"); NEG = rc.HexColor("#cf222e"); ACC = rc.HexColor("#117d70")
+    MUT = rc.HexColor("#6b7280"); INK = rc.HexColor("#111827"); HEADBG = rc.HexColor("#1f2937")
+    LINE = rc.HexColor("#d0d7de"); BAND = rc.HexColor("#f6f8fa")
+
+    styles = getSampleStyleSheet()
+    h1 = ParagraphStyle("h1", parent=styles["Title"], fontSize=17, textColor=INK, alignment=0, spaceAfter=1)
+    meta = ParagraphStyle("meta", parent=styles["Normal"], fontSize=8.5, textColor=MUT, spaceAfter=6)
+    acct = ParagraphStyle("acct", parent=styles["Normal"], fontSize=10, textColor=INK, leading=14, spaceBefore=9, spaceAfter=2)
+    note = ParagraphStyle("note", parent=styles["Normal"], fontSize=8, textColor=MUT, spaceAfter=2)
+    story = []
+
+    story.append(Paragraph("Recovery Portfolio", h1))
+    px = "Live prices · Robinhood" if nlive else "CSV snapshot prices"
+    story.append(Paragraph(f"{fname} &nbsp;·&nbsp; {ftime} &nbsp;·&nbsp; {px} &nbsp;·&nbsp; "
+                           f"if every stock recovered to its average cost", meta))
+
+    # ── hero tiles ──
+    def tile(lbl, val, col, sub):
+        return Paragraph(f"<font size=7.5 color='#6b7280'>{lbl}</font><br/>"
+                         f"<font size=15 color='{col}'><b>{val}</b></font><br/>"
+                         f"<font size=7 color='#6b7280'>{sub}</font>", styles["Normal"])
+    hero = Table([[tile("PORTFOLIO NOW", _money(g_now), "#111827", "stocks live + options + cash"),
+                   tile("IF STOCKS RECOVER TO AVG", _money(g_rec), "#117d70", "options &amp; cash unchanged"),
+                   tile("RECOVERY NEEDED", _money(g_gap), "#cf222e" if g_gap > 0 else "#1a7f37",
+                        f"stocks must rise +{climb:.1f}% on average" if g_gap > 0 else "already whole")]],
+                  colWidths=[3.3 * inch] * 3)
+    hero.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.5, LINE), ("INNERGRID", (0, 0), (-1, -1), 0.5, LINE),
+                              ("VALIGN", (0, 0), (-1, -1), "TOP"), ("TOPPADDING", (0, 0), (-1, -1), 9),
+                              ("BOTTOMPADDING", (0, 0), (-1, -1), 9), ("LEFTPADDING", (0, 0), (-1, -1), 11)]))
+    story.append(hero); story.append(Spacer(1, 10))
+
+    tbl_base = [("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("BACKGROUND", (0, 0), (-1, 0), HEADBG),
+                ("TEXTCOLOR", (0, 0), (-1, 0), rc.white), ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+                ("GRID", (0, 0), (-1, -1), 0.4, LINE), ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
+                ("ALIGN", (0, 0), (0, -1), "LEFT"), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6), ("RIGHTPADDING", (0, 0), (-1, -1), 6)]
+
+    # ── account summary table ──
+    data = [["Account", "Holdings", "Portfolio Now", "ATH", "If Recovered", "Recovery Needed", "Stocks ↑"]]
+    cmds = []; t_now = t_rec = t_gap = 0.0
+    for _, rec, R in sections:
+        t_now += R["port_now"]; t_rec += R["port_rec"]; t_gap += R["recovery"]
+        up = R["recovery"] > 0
+        gap_s = _money(R["recovery"]) if up else "whole ✓"
+        climb_s = f"+{R['recovery']/R['s_now']*100:.1f}%" if (up and R["s_now"]) else "—"
+        ath = ath_map.get(rec["label"], 0.0)
+        ath_s = f"{_money(ath)}  ({(R['port_now']/ath-1)*100:+.1f}%)" if ath > 0 else "—"
+        data.append([rec["label"], str(R["n"]), _money(R["port_now"]), ath_s, _money(R["port_rec"]), gap_s, climb_s])
+        ri = len(data) - 1
+        cmds.append(("TEXTCOLOR", (4, ri), (4, ri), ACC))
+        cmds.append(("TEXTCOLOR", (5, ri), (6, ri), NEG if up else POS))
+    nsum = sum(R["s_now"] for _, _, R in sections)
+    data.append(["TOTAL", str(sum(R["n"] for _, _, R in sections)), _money(t_now), "—", _money(t_rec),
+                 _money(t_gap) if t_gap > 0 else "whole ✓", f"+{t_gap/nsum*100:.1f}%" if (t_gap > 0 and nsum) else "—"])
+    tr = len(data) - 1
+    cmds += [("FONTNAME", (0, tr), (-1, tr), "Helvetica-Bold"), ("BACKGROUND", (0, tr), (-1, tr), BAND),
+             ("TEXTCOLOR", (4, tr), (4, tr), ACC), ("TEXTCOLOR", (5, tr), (6, tr), NEG if t_gap > 0 else POS)]
+    st_tbl = Table(data, colWidths=[1.5 * inch, 0.8 * inch, 1.35 * inch, 1.95 * inch, 1.35 * inch, 1.5 * inch, 0.9 * inch], repeatRows=1)
+    st_tbl.setStyle(TableStyle(tbl_base + cmds))
+    story.append(st_tbl)
+
+    # ── per-account detail ──
+    needf = SORT_OPTS["↑ Needed"]
+    for _, rec, R in sections:
+        up = R["recovery"] > 0
+        rcol = "#cf222e" if up else "#1a7f37"
+        climb_a = (R["recovery"] / R["s_now"] * 100) if R["s_now"] else 0.0
+        hdr = (f"<b>{rec['label']}</b> &nbsp;<font size=8 color='#6b7280'>{R['n']} holdings · {R['holes']} underwater</font>"
+               f" &nbsp;&nbsp;<font size=8 color='#6b7280'>Portfolio now</font> <b>{_money(R['port_now'])}</b>"
+               f" → <font color='#117d70'>{_money(R['port_rec'])}</font>"
+               f" &nbsp;<font size=8 color='#6b7280'>Recovery</font> <font color='{rcol}'>{_money(R['recovery'])}"
+               + (f" (+{climb_a:.1f}%)" if up else "") + "</font>")
+        story.append(Paragraph(hdr, acct))
+        story.append(Paragraph(f"Stocks {_money(R['s_now'])} → {_money(R['s_be'])} at avg &nbsp;·&nbsp; "
+                               f"Options {_money(R['opt'])} &nbsp;·&nbsp; Cash {_money(R['cash'])}", note))
+        rows = sorted(rec["shares"], key=lambda r: (not r.get("no_cost", False), needf(r)))
+        if not rows:
+            story.append(Paragraph("No stock holdings.", note)); continue
+        d = [["Stock", "Avg Cost", "Now Px", "Cur Strike", "Assign $", "Shares", "Recovery $", "If Called", "Now $", "At Avg $", "↑ Needed", "Prem"]]
+        dc = []
+        for r in rows:
+            nc = r.get("no_cost")
+            if nc:
+                avg = "N/A"; atavg = "—"; rec_s = "cost N/A"; need = "—"
+            else:
+                avg = f"${r['avg']:,.2f}" + (" TL" if r.get("basis_src") == "TL" else "")
+                atavg = _money(r["be"]); uu = r["gap"] > 0
+                rec_s = _money(r["gap"]) if uu else "above ✓"
+                need = f"+{r['gap_pct']:.0f}%" if uu else f"+{abs(r['gap_pct']):.0f}% up"
+            assign = f"${r['assign']:,.2f}" if r.get("assign") else "—"
+            # Current Strike + If Called — from the live covered-call strike(s): (strike − avg) × covered shares.
+            wavg, called_pl, _cov = _cc_strike_wavg(r)
+            strike_s = f"${wavg:,.2f}" if wavg is not None else "—"
+            if nc:
+                called_pl = None
+            called = "—" if called_pl is None else (("+" + _money(called_pl)) if called_pl >= 0 else _money(called_pl))
+            prem = f"+{_money(r['prem_collected'])}" if r.get("prem_collected") else "—"
+            d.append([r["stock"], avg, f"${r['now_px']:,.2f}", strike_s, assign, f"{r['qty']:g}",
+                      rec_s, called, _money(r["now"]), atavg, need, prem])
+            ri = len(d) - 1
+            if not nc:
+                dc.append(("TEXTCOLOR", (6, ri), (6, ri), NEG if r["gap"] > 0 else POS))   # Recovery $
+                dc.append(("TEXTCOLOR", (10, ri), (10, ri), NEG if r["gap"] > 0 else POS)) # ↑ Needed
+            if called_pl is not None:
+                dc.append(("TEXTCOLOR", (7, ri), (7, ri), POS if called_pl >= 0 else NEG)) # If Called
+            if r.get("prem_collected"):
+                dc.append(("TEXTCOLOR", (11, ri), (11, ri), POS))
+        dt = Table(d, colWidths=[0.72 * inch, 0.9 * inch, 0.8 * inch, 0.82 * inch, 0.82 * inch, 0.58 * inch,
+                                 0.95 * inch, 0.9 * inch, 0.9 * inch, 0.9 * inch, 0.72 * inch, 0.82 * inch], repeatRows=1)
+        dt.setStyle(TableStyle(tbl_base + dc + [("BACKGROUND", (0, 1), (-1, -1), rc.white)]))
+        story.append(dt)
+
+    buf = BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(letter), leftMargin=0.4 * inch, rightMargin=0.4 * inch,
+                            topMargin=0.4 * inch, bottomMargin=0.4 * inch, title="Recovery Portfolio")
+    doc.build(story)
+    return buf.getvalue()
+
+
 def render(c: dict) -> None:
-    ucol, rcol = st.columns([5, 1], vertical_alignment="bottom")
+    ucol, rcol, pcol = st.columns([4, 1, 1], vertical_alignment="bottom")
     with ucol:
         up = st.file_uploader("Upload Fidelity positions CSV", type=["csv"], key="recp_up",
                               help="Fidelity → Positions → Download. Kept for this session; re-upload to refresh prices.")
@@ -380,6 +741,7 @@ def render(c: dict) -> None:
         if st.button("↻ Clear", use_container_width=True, help="Drop the loaded CSV"):
             state.save_fidelity_raw(None, {})
             st.rerun()
+    pdf_slot = pcol.empty()                              # filled after the data is built (needs sections)
     if up is not None:
         state.save_fidelity_raw(up.getvalue(),
                                 {"name": up.name, "time": datetime.now().strftime("%Y-%m-%d %I:%M %p")})
@@ -434,7 +796,22 @@ def render(c: dict) -> None:
                 sub=f"stocks must rise +{climb:.1f}% on average" if g_gap > 0 else "already whole")
         + "</div>", unsafe_allow_html=True)
     # ── Account breakup table (the at-a-glance summary under the hero) ──
-    st.markdown(_summary_table(c, sections), unsafe_allow_html=True)
+    try:
+        ext = gsheet.monitor_externals()
+        ath_map = {"IRA": ext.get("ath_ira", 0.0), "LLC": ext.get("ath_llc", 0.0)}
+    except Exception:
+        ath_map = {}
+    st.markdown(_summary_table(c, sections, ath_map), unsafe_allow_html=True)
+
+    # ── PDF export (hero + summary + per-account detail, all accounts) → the reserved top-row slot ──
+    try:
+        pdf_bytes = _report_pdf(sections, ath_map, g_now, g_rec, g_gap, climb, fname, ftime, nlive)
+        stamp = datetime.now().strftime("%Y-%m-%d")
+        pdf_slot.download_button("⬇ PDF", data=pdf_bytes, file_name=f"JP_Recovery_Portfolio_{stamp}.pdf",
+                                 mime="application/pdf", use_container_width=True,
+                                 help="Download this screen (hero + summary + per-account detail) as a PDF")
+    except Exception as e:
+        pdf_slot.caption(f"PDF n/a: {e}")
 
     # ── Per-account detail ──
     hcol, scol = st.columns([3, 2], vertical_alignment="bottom")
@@ -489,7 +866,7 @@ def render(c: dict) -> None:
                    "same Recovery Portfolio with your true Fidelity numbers — no CSV upload on the phone. "
                    "Re-paste whenever you upload a fresh CSV. CASH / OPTIONS rows carry each account's "
                    "non-stock value so the portfolio totals still tie to Fidelity.")
-        st.code(_sheet_tsv(sections), language=None)
+        st.code(_sheet_tsv(sections, ath_map), language=None)
 
     rules_card(c, _LEAD, _STEPS, title="How this tool works", sub="the math")
 
@@ -505,5 +882,7 @@ _STEPS = [
     ("Portfolio now = stocks + options + cash", "every row's Current Value — ties to your Fidelity account total to the dollar"),
     ("Stocks at avg = shares × Average Cost Basis", "the break-even value — each holding's paper loss erased"),
     ("Recovery $ = stocks at avg − stocks now", "the hole to climb; ↑ Needed = how much the stock must rise (avg ÷ now − 1)"),
+    ("Current Strike = your live covered-call strike", "the price the shares get CALLED AWAY at today (NOT Assign $, which is the price you were PUT the shares at). Blended when the CC is laddered across strikes; '—' when no covered call is open on the name."),
+    ("If Called = (Current Strike − Avg Cost) × Shares", "the gain/loss you LOCK IN if the shares are called away at your current strike — green when the strike sits at/above your cost, RED when it's below cost (a real loss). This is the recovery-CC trade-off made visible."),
     ("Options & cash stay as-is", "only stocks recover; short options show as a negative value, exactly as Fidelity reports them"),
 ]
