@@ -11,3 +11,4 @@ data_cache/
 *.out
 *.bak
 bot/*state*.json
+ui/pages/*state*.json

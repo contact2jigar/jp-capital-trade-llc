@@ -36,7 +36,7 @@ ACCT_NAMES = {
     "148537624": "IRA",             # Traditional IRA
     "Z52229635": "LLC",             # Limited Liability Company
     "270254439": "Rollover IRA",
-    "264825991": "ROTH IRA",
+    "264825991": "Roth IRA",        # canonical label — matches the JPDataRepository tables (iPhone store keys by exact label)
     "X77951079": "Individual-TOD",  # holds the CRDO LEAP
     "X64917767": "Joint-TOD",
 }
@@ -393,6 +393,96 @@ def _sheet_tsv(sections, ath_map=None) -> str:
         if abs(rec["opt"]) > 0.005:
             lines.append(f"{label}\tOPTIONS\t\t\t\t{rec['opt']:.2f}\t{rec['opt']:.2f}\t\t\t")
     return "\n".join(lines)
+
+
+ASSETS_HEADER = ["account", "symbol", "shares", "average_cost",
+                 "assignment_strike", "target_exit_price", "last_px", "updated"]
+
+
+def _numstr(v, spec: str = "g") -> str:
+    """Format a number for the sheet, or '' for missing / NaN / inf — so a blank cell stays
+    blank instead of being written as the literal text 'nan'."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return ""
+    if f != f or f == float("inf") or f == float("-inf"):   # NaN or infinity
+        return ""
+    return format(f, spec)
+
+
+def _keepable(v) -> str:
+    """A retained sheet value, or '' when it's blank or a stray 'nan'/'none' placeholder."""
+    s = str(v).strip()
+    return "" if s.lower() in ("", "nan", "none") else s
+
+
+def _repo_asset_rows(sections) -> tuple[list, dict]:
+    """Build the PortfolioAssets rows (header order above) + {label: (cash, opt)} from the parsed
+    holdings, RETAINING each row's target_exit_price (and assignment_strike when TradeLog has none)
+    from the current PortfolioAssets table. last_px = the fresh live/CSV price. Shared by the one-click
+    sync and the manual-paste fallback so both emit the identical new-format table."""
+    from datetime import date as _date
+    from config import sheet as _cfg
+
+    today = _date.today().isoformat()
+    keep_exit: dict = {}
+    keep_assign: dict = {}
+    try:
+        cur = gsheet.read_published_csv(_cfg.DATA_REPO_ID, _cfg.data_repo_gid("portfolio_assets"))
+        if cur is not None and not cur.empty:
+            for _, r in cur.iterrows():
+                k = (str(r.get("account", "")).strip().upper(), str(r.get("symbol", "")).strip().upper())
+                te = _keepable(r.get("target_exit_price", ""))
+                if te:
+                    keep_exit[k] = te
+                asg = _keepable(r.get("assignment_strike", ""))
+                if asg:
+                    keep_assign[k] = asg
+    except Exception:
+        pass
+
+    rows: list = []
+    acct_meta: dict = {}            # label -> (cash, opt)
+    for _num_, rec, _R in sections:
+        label = rec["label"]
+        acct_meta[label] = (rec.get("cash", 0.0), rec.get("opt", 0.0))
+        for r in rec["shares"]:
+            k = (label.upper(), r["stock"].upper())
+            assign = _numstr(r.get("assign")) or keep_assign.get(k, "")
+            rows.append([label, r["stock"], _numstr(r.get("qty")), _numstr(r.get("avg"), ".4f"),
+                         assign, keep_exit.get(k, ""),
+                         _numstr(r.get("now_px", r.get("avg")), ".4f"), today])
+    return rows, acct_meta
+
+
+def _assets_tsv(sections) -> str:
+    """The new 8-column PortfolioAssets table as TSV (manual-paste fallback for the one-click sync)."""
+    rows, _ = _repo_asset_rows(sections)
+    return "\n".join(["\t".join(ASSETS_HEADER)] + ["\t".join(str(x) for x in r) for r in rows])
+
+
+def _sync_to_repo(sections) -> tuple[bool, str]:
+    """Push the parsed Fidelity holdings → JPDataRepository, so one upload refreshes BOTH the web and
+    the iPhone with no copy-paste:
+      • PortfolioAssets — REPLACED with the current holdings (sold-out names drop out), RETAINING each
+        row's target_exit_price (and assignment_strike when TradeLog has none). last_px = the fresh
+        live/CSV price, so the Portfolio card has a correct fallback when RH is dormant.
+      • PortfolioAccounts — cash / options_value UPSERTED per account; ATH / YTD-start rows untouched.
+    Needs the web app's `replace` mode deployed. Returns (ok, message)."""
+    from datetime import date as _date
+    from services import config_store
+
+    today = _date.today().isoformat()
+    rows, acct_meta = _repo_asset_rows(sections)
+    ok = config_store.replace_table("PortfolioAssets", rows)
+    for label, (cash, opt) in acct_meta.items():
+        if not config_store.upsert("PortfolioAccounts", {"account": label},
+                                   {"cash": round(cash, 2), "options_value": round(opt, 2)}):
+            ok = False
+    msg = (f"✓ Synced {len(rows)} holdings + {len(acct_meta)} accounts to JPDataRepository · {today}"
+           if ok else "Sync failed — is the JPDataRepository web app deployed with `replace` mode?")
+    return ok, msg
 
 
 def _tile(c, label, value, color=None, sub=""):
@@ -859,14 +949,31 @@ def render(c: dict) -> None:
         if rows:
             st.markdown(_acct_table(c, rows), unsafe_allow_html=True)
 
-    # ── Copy-for-Sheet export — manual bridge so the iPhone can show these true values ──
-    with st.expander("📱 Copy for the iPhone — paste into a 'RecoveryPortfolio' sheet tab"):
-        st.caption("Make a tab named **RecoveryPortfolio** in the workbook, click **A1**, and paste "
-                   "(use the copy button, top-right of the box). The iPhone reads this tab to show the "
-                   "same Recovery Portfolio with your true Fidelity numbers — no CSV upload on the phone. "
-                   "Re-paste whenever you upload a fresh CSV. CASH / OPTIONS rows carry each account's "
-                   "non-stock value so the portfolio totals still tie to Fidelity.")
-        st.code(_sheet_tsv(sections, ath_map), language=None)
+    # ── Sync to JPDataRepository — one click updates PortfolioAssets + PortfolioAccounts for BOTH
+    #    the web and the iPhone (retains each holding's target exit price; drops sold-out names). ──
+    st.markdown(f"<div style='font-size:12px;font-weight:700;letter-spacing:1px;text-transform:uppercase;"
+                f"color:{c['muted']};margin:22px 0 2px'>Sync to JPDataRepository</div>", unsafe_allow_html=True)
+    scol, mcol = st.columns([1, 3], vertical_alignment="center")
+    with scol:
+        do_sync = st.button("⬆ Sync holdings", use_container_width=True,
+                            help="Write these holdings to PortfolioAssets + PortfolioAccounts. "
+                                 "Keeps each stock's target exit price; removes sold-out positions.")
+    with mcol:
+        if do_sync:
+            ok, msg = _sync_to_repo(sections)
+            (st.success if ok else st.error)(msg)
+        else:
+            st.caption("Updates both apps from this CSV — **target exit prices are preserved**, "
+                       "sold-out names are dropped, and `last_px` is refreshed so values stay right "
+                       "when markets are closed. ATH / YTD-start are left untouched.")
+
+    # ── Manual paste fallback — only if the web-app sync isn't available ──
+    with st.expander("📋 Manual paste (fallback) — PortfolioAssets TSV"):
+        st.caption("Only needed if the one-click sync above isn't working. Click **A1** in the "
+                   "**PortfolioAssets** tab and paste — this is the new 8-column format "
+                   "(target exit prices retained). Then set each account's cash / options in "
+                   "**PortfolioAccounts** by hand.")
+        st.code(_assets_tsv(sections), language=None)
 
     rules_card(c, _LEAD, _STEPS, title="How this tool works", sub="the math")
 

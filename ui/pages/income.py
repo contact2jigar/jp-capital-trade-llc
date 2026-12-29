@@ -109,7 +109,7 @@ _FEED_SPOT_TOL = 0.06
 
 @st.cache_data(ttl=120, show_spinner=False)
 def _pick(stock: str, spot: float, kind: str, target_delta: float, dte_target: int,
-          floor: float = 0.0, max_aor: float = 0.0, cboe_first: bool = True) -> dict | None:
+          floor: float = 0.0, max_aor: float = 0.0, cboe_first: bool = False) -> dict | None:
     """The `kind` ('call'/'put') strike nearest `target_delta` at the expiry nearest
     `dte_target`. prem = (bid+mid)/2 blend; liquidity-guarded. `floor` (for a flipped
     ITM put → covered call) keeps strike ≥ floor.
@@ -243,7 +243,7 @@ def _populate() -> dict:
 
 # ── Step 2: PRICE — fill each row off the live chain (slow) ───────────────────
 def _build_legs(pop: dict, call_delta, put_delta, call_dte, put_dte, progress=None,
-                max_aor: float = 0.0, cboe_first: bool = True) -> list[dict]:
+                max_aor: float = 0.0, cboe_first: bool = False) -> list[dict]:
     price = call_delta is not None
     put_strikes = pop["put_strikes"]; call_strikes = pop["call_strikes"]
     legs: list[dict] = []
@@ -453,6 +453,178 @@ def _income_pdf(P: dict) -> bytes:
     return buf.getvalue()
 
 
+# ── Premium Estimator (5 cards) — the headline readout ────────────────────────
+#   Answers: for the capital I've deployed, what premium / AOR am I getting, and
+#   does it clear my weekly / monthly income goal? (web parity with iPhone)
+def _estimator(c: dict, inc: list[dict], legs: list[dict], wcap: float,
+               grand_today: float, prem_t: float, up_t: float) -> str:
+    def agg(sub, typ=None):
+        pl = csh = dcash = 0.0
+        for L in sub:
+            if typ and typ not in L["typ"]:
+                continue
+            pl += L["pl"]; csh += L["cash"]; dcash += (L["dte"] or 0) * L["cash"]
+        return pl, csh, dcash
+
+    def aor(g):                                     # fraction
+        return (g[0] * 365 / g[2]) if g[2] else 0.0
+
+    tot = agg(inc)
+    deployed = tot[1]
+    avgdte   = (tot[2] / tot[1]) if tot[1] else 0.0
+    a        = aor(tot)
+    deploypct  = (deployed / wcap) if wcap else 0.0
+    undeployed = max(0.0, wcap - deployed)
+    npos = len(inc)
+
+    cboe  = sum(1 for L in inc if L.get("approx"))
+    stale = sum(1 for L in legs if L.get("stale") and not L.get("strike"))
+    source = ("—" if not inc else
+              "Live · RH" if cboe == 0 else
+              "Delayed · CBOE" if cboe == npos else "RH + CBOE")
+    if stale:
+        source += f" · ⚠{stale} stale"
+
+    gold, pos, neg, blue = c["gold"], c["pos"], c["neg"], c["blue"]
+    bd, bds = c["border"], c.get("border_soft", c["border"])
+
+    def card(title, icon, trailing, inner):
+        tr = (f"<span style='font-size:12px;font-weight:700;color:{c['muted']};'>{trailing}</span>"
+              if trailing else "")
+        return (f"<div style='background:{c['panel']};border:1px solid {bd};border-radius:14px;"
+                f"padding:16px;'><div style='display:flex;align-items:center;gap:8px;"
+                f"margin-bottom:12px;'><span style='font-size:14px;'>{icon}</span>"
+                f"<span style='font-size:13px;font-weight:800;letter-spacing:.5px;"
+                f"color:{c['text']};'>{title}</span><span style='flex:1;'></span>{tr}</div>{inner}</div>")
+
+    def metric(label, val, col):
+        return (f"<div style='flex:1;'><div style='font-size:10px;color:{c['muted']};'>{label}</div>"
+                f"<div style='font-size:20px;font-weight:900;color:{col};"
+                f"font-variant-numeric:tabular-nums;'>{val}</div></div>")
+
+    def bar(frac, col):
+        w = max(2.0, min(100.0, frac * 100))
+        return (f"<div style='height:8px;background:{bd};border-radius:5px;overflow:hidden;"
+                f"margin:6px 0;'><div style='height:100%;width:{w:.1f}%;background:{col};"
+                f"border-radius:5px;'></div></div>")
+
+    def brow(name, ncol, g, bold=False):
+        fw = 900 if bold else 700
+        nc = c["text"] if bold else ncol
+        return (f"<div style='display:flex;padding:8px 0;border-bottom:1px solid {bds};"
+                f"font-size:12.5px;font-weight:{fw};font-variant-numeric:tabular-nums;'>"
+                f"<span style='flex:1;color:{nc};'>{name}</span>"
+                f"<span style='width:33%;text-align:right;color:{c['text']};'>{_money(g[1])}</span>"
+                f"<span style='width:30%;text-align:right;color:{c['text']};'>{_money(g[0])}</span>"
+                f"<span style='width:18%;text-align:right;color:{gold};'>{aor(g)*100:.1f}%</span></div>")
+
+    def bhead(c0):
+        return (f"<div style='display:flex;font-size:10px;font-weight:800;color:{c['muted']};"
+                f"padding-bottom:6px;border-bottom:1px solid {bd};'>"
+                f"<span style='flex:1;'>{c0}</span>"
+                f"<span style='width:33%;text-align:right;'>Capital</span>"
+                f"<span style='width:30%;text-align:right;'>Premium</span>"
+                f"<span style='width:18%;text-align:right;'>AOR</span></div>")
+
+    # ── Card 1: INCOME PLANNER ──
+    hero = (f"<div style='background:{c['raised']};border-radius:12px;padding:14px;margin-bottom:14px;'>"
+            f"<div style='font-size:10px;font-weight:800;letter-spacing:.5px;color:{c['muted']};'>"
+            f"ESTIMATED PREMIUM</div>"
+            f"<div style='font-size:34px;font-weight:950;color:{pos};"
+            f"font-variant-numeric:tabular-nums;'>{_money(tot[0])}</div>"
+            f"<div style='font-size:11px;color:{c['muted']};'>{npos} positions · {source}</div></div>")
+    c1 = card("INCOME PLANNER", "💵", f"{round(avgdte)} DTE",
+              hero
+              + f"<div style='display:flex;gap:10px;margin-bottom:10px;'>"
+                f"{metric('Capital deployed', _money(deployed), c['text'])}"
+                f"{metric('Estimated AOR', f'{a*100:.2f}%', gold)}</div>"
+              + f"<div style='display:flex;gap:10px;'>"
+                f"{metric('Wheel capital', _money(wcap), c['text'])}"
+                f"{metric('Deployment', f'{deploypct*100:.1f}%', c['text'])}</div>"
+              + bar(deploypct, blue)
+              + f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
+                f"<span style='font-size:11px;color:{c['muted']};'>Undeployed capital</span>"
+                f"<span style='font-size:14px;font-weight:800;color:{c['text']};"
+                f"font-variant-numeric:tabular-nums;'>{_money(undeployed)}</span></div>")
+
+    # ── Card 2: INCOME TARGET (30% AOR on deployed capital) ──
+    tgt_aor = 0.30
+    est_ann, tgt_ann = a * deployed, tgt_aor * deployed
+    progress = (a / tgt_aor) if tgt_aor else 0.0
+
+    def trow(label, tgt, est):
+        gap = est - tgt
+        gcol = pos if gap >= 0 else neg
+        gtxt = ("+" if gap >= 0 else "−") + _money(abs(gap))
+        return (f"<div style='display:flex;padding:8px 0;border-bottom:1px solid {bds};"
+                f"font-size:12.5px;font-weight:700;font-variant-numeric:tabular-nums;'>"
+                f"<span style='flex:1;color:{c['text']};'>{label}</span>"
+                f"<span style='width:30%;text-align:right;color:{c['text']};'>{_money(tgt)}</span>"
+                f"<span style='width:30%;text-align:right;color:{c['text']};'>{_money(est)}</span>"
+                f"<span style='width:26%;text-align:right;color:{gcol};'>{gtxt}</span></div>")
+
+    c2 = card("INCOME TARGET", "🎯", f"{int(tgt_aor*100)}% AOR",
+              f"<div style='display:flex;font-size:10px;font-weight:800;color:{c['muted']};"
+              f"padding-bottom:6px;border-bottom:1px solid {bd};'>"
+              f"<span style='flex:1;'>Period</span><span style='width:30%;text-align:right;'>Target</span>"
+              f"<span style='width:30%;text-align:right;'>Estimated</span>"
+              f"<span style='width:26%;text-align:right;'>Gap</span></div>"
+              + trow("Weekly", tgt_ann / 52, est_ann / 52)
+              + trow("Monthly", tgt_ann / 12, est_ann / 12)
+              + bar(progress, gold)
+              + f"<div style='display:flex;justify-content:space-between;'>"
+                f"<span style='font-size:12px;font-weight:800;color:{gold};'>"
+                f"{progress*100:.1f}% of income goal</span>"
+                f"<span style='font-size:10px;color:{c['muted']};'>On deployed capital</span></div>")
+
+    # ── Card 3: PREMIUM BREAKDOWN (CC vs CSP) ──
+    c3 = card("PREMIUM BREAKDOWN", "🥧", "",
+              bhead("Type")
+              + brow("CC", gold, agg(inc, "CALL"))
+              + brow("CSP", pos, agg(inc, "PUT"))
+              + brow("Total", c["text"], tot, bold=True))
+
+    # ── Card 4: BY ACCOUNT ──
+    ira = agg([L for L in inc if L["acct"] == "IRA"])
+    llc = agg([L for L in inc if L["acct"] == "LLC"])
+    c4 = card("BY ACCOUNT", "👥", "",
+              bhead("Account")
+              + brow("IRA", dot_for("IRA"), ira)
+              + brow("LLC", dot_for("LLC"), llc)
+              + brow("Total", c["text"], tot, bold=True))
+
+    # ── Card 5: PROJECTION — current → projected, for the WHEEL and the whole PORTFOLIO ──
+    gain = prem_t + up_t                                     # this cycle's income, applied to both bases
+
+    def projline(label, cur):
+        proj = cur + gain
+        return (f"<div style='padding:5px 0;'>"
+                f"<div style='display:flex;justify-content:space-between;'>"
+                f"<span style='font-size:10px;font-weight:800;letter-spacing:.5px;color:{c['muted']};'>{label}</span>"
+                f"<span style='font-size:12px;font-weight:800;color:{pos};"
+                f"font-variant-numeric:tabular-nums;'>+{_money(gain)}</span></div>"
+                f"<div style='display:flex;align-items:center;gap:8px;'>"
+                f"<span style='font-size:18px;font-weight:900;color:{c['text']};"
+                f"font-variant-numeric:tabular-nums;'>{_money(cur)}</span>"
+                f"<span style='font-size:14px;font-weight:800;color:{c['muted']};'>→</span>"
+                f"<span style='font-size:18px;font-weight:900;color:{pos};"
+                f"font-variant-numeric:tabular-nums;'>{_money(proj)}</span></div></div>")
+
+    c5 = card("PROJECTION", "📈", "",
+              f"<div style='font-size:11px;color:{c['muted']};margin-bottom:6px;'>"
+              f"Current → projected · if every leg plays out this cycle</div>"
+              + projline("WHEEL CAPITAL", wcap)
+              + f"<div style='height:1px;background:{bds};margin:4px 0;'></div>"
+              + projline("PORTFOLIO", grand_today)
+              + f"<div style='height:1px;background:{bd};margin:8px 0;'></div>"
+              + f"<div style='font-size:10.5px;font-weight:700;color:{c['muted']};'>"
+                f"+premium {_money(prem_t)} · +upside {_money(up_t)}</div>")
+
+    return (f"<div style='display:grid;grid-template-columns:repeat(2,1fr);gap:12px;"
+            f"margin:4px 0 12px;'>{c1}{c2}{c3}{c4}"
+            f"<div style='grid-column:1/-1;'>{c5}</div></div>")
+
+
 def render(c: dict) -> None:
     # ── control bar: Δ steppers · expiry dropdowns · Go (price) · Refresh (rebuild) ──
     cc1, cc2, cma, ccb, cc3, cc4, cg, crf, cpdf = st.columns(
@@ -463,14 +635,15 @@ def render(c: dict) -> None:
                                 key="inc_maxaor",
                                 help="Caps annualized return — lower it to push strikes further "
                                      "OTM for MORE upside room (e.g. 45 → 36)")
-    # Data feed: CBOE (fast bulk, ~15-min delayed — can go stale after hours) vs Robinhood LIVE
-    # (accurate even after close, but slower per-contract). Mirrors the Recovery tool's toggle.
-    ccb.markdown("<div style='font-size:0.875rem;margin-bottom:0.3rem;white-space:nowrap;'>CBOE only</div>",
+    # Data feed: Robinhood LIVE by default (accurate even after close); tick "Use CBOE" for the
+    # fast bulk CBOE feed (~15-min delayed — can go stale after hours). RH-first mirrors the iPhone.
+    ccb.markdown("<div style='font-size:0.875rem;margin-bottom:0.3rem;white-space:nowrap;'>Use CBOE</div>",
                  unsafe_allow_html=True)
-    cbo = ccb.checkbox("CBOE only", value=True, key="inc_cboe", label_visibility="collapsed",
-                       help="Fast bulk CBOE feed (one request, real delta, ~15-min delayed). After hours its "
-                            "spot can go stale → '⚠ stale feed'. UNCHECK for Robinhood LIVE prices — accurate "
-                            "after close, but slower (per-contract pull).")
+    use_cboe = ccb.checkbox("Use CBOE", value=False, key="inc_cboe", label_visibility="collapsed",
+                       help="OFF (default) = Robinhood LIVE prices — accurate even after close (per-contract pull, "
+                            "slower). TICK for the fast bulk CBOE feed (one request, real delta, ~15-min delayed) — "
+                            "but its spot can go stale after hours → '⚠ stale feed'.")
+    cbo = use_cboe        # cboe_first flag: True only when the user opts into CBOE
     fris = _fridays()
     didx = _nearest_idx(fris, 21)
     c_exp = cc3.selectbox("Call expiry", fris, index=didx, format_func=_fri_label, key="inc_cexp")
@@ -515,7 +688,7 @@ def render(c: dict) -> None:
         put_delta = committed["pd"] / 100.0
         call_dte, put_dte = committed["cdte"], committed["pdte"]
         max_aor = float(committed.get("maxaor") or 0)
-        cboe_only = bool(committed.get("cboe", True))        # feed chosen at Go time
+        cboe_only = bool(committed.get("cboe", False))       # feed chosen at Go time (RH-first default)
         csel, psel = f"{committed['cd']}Δ", f"{committed['pd']}Δ"
         legs = st.session_state.get("inc_legs")
         if legs is None:                                     # price ONCE (right after ▶ Go), then cache it
@@ -574,74 +747,16 @@ def render(c: dict) -> None:
         g_proj = grand_today + g_gain
         g_pct = (g_gain / grand_today * 100) if grand_today else 0.0
 
-        def _eqcell(lbl, val, col):          # one labelled term in the equation row
-            return (f"<div style='padding:7px 15px;'>"
-                    f"<div style='font-size:9.5px;font-weight:800;letter-spacing:.5px;"
-                    f"color:{c['muted']};text-transform:uppercase;'>{lbl}</div>"
-                    f"<div style='font-size:16px;font-weight:900;color:{col};"
-                    f"font-variant-numeric:tabular-nums;margin-top:2px;'>{val}</div></div>")
-
-        def _op(sym):                        # the + / = operators between terms
-            return (f"<div style='display:flex;align-items:center;padding:0 4px;font-size:16px;"
-                    f"font-weight:800;color:{c['muted']};'>{sym}</div>")
-
-        eq = (f"<div style='display:inline-flex;align-items:stretch;flex-wrap:wrap;margin-top:10px;"
-              f"border:1px solid {c['border']};border-radius:10px;overflow:hidden;background:{_raised};'>"
-              f"{_eqcell('Current portfolio', _money(grand_today), c['text'])}{_op('+')}"
-              f"{_eqcell('Premium', '+' + _money(prem_t), c['pos'])}{_op('+')}"
-              f"{_eqcell('Upside', '+' + _money(up_t), c['pos'])}{_op('=')}"
-              f"{_eqcell('Projected', _money(g_proj), _accent)}</div>")
-
-        chip = (f"all {covered} legs called · calls {csel} · puts {psel}"
-                + (f" · cap {int(max_aor)}%" if max_aor else ""))
-        retnote = (f"<div style='font-size:10.5px;color:{c['muted']};margin-top:8px;'>"
-                   f"current = {_money(wheel_today)} wheel + {_money(nonwheel)} retirement "
-                   f"(Rollover + Roth, flat — no options)</div>" if nonwheel else "")
-
-        st.markdown(
-            f"<div style='background:{c['panel']};border:1px solid {c['border']};border-left:3px solid "
-            f"{_accent};border-radius:12px;padding:12px 18px;margin:4px 0 12px;'>"
-            f"<div style='display:flex;align-items:center;gap:10px;flex-wrap:wrap;'>"
-            f"<span style='font-size:11px;font-weight:900;letter-spacing:.4px;color:{_accent};'>"
-            f"🌐 TOTAL PORTFOLIO</span>"
-            f"<span style='font-size:10.5px;font-weight:700;color:{c['muted']};background:{_raised};"
-            f"border:1px solid {c['border']};border-radius:20px;padding:2px 11px;'>{chip}</span></div>"
-            f"<div style='display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:6px;'>"
-            f"<span style='font-size:30px;font-weight:950;color:{c['text']};'>{_money(g_proj)}</span>"
-            f"<span style='font-size:14px;font-weight:900;color:{c['pos']};background:{c['pos']}1f;"
-            f"border-radius:8px;padding:3px 10px;'>+{_money(g_gain)} · +{g_pct:.1f}%</span></div>"
-            f"{eq}{retnote}</div>", unsafe_allow_html=True)
-        # ── Per-account summary — shared Recovery-Portfolio-style table (consistent across tools) ──
-        n_ira = sum(1 for L in inc if L["acct"] == "IRA")
-        n_llc = sum(1 for L in inc if L["acct"] == "LLC")
-
-        def _ath_cell(today, ath):
-            if ath and ath > 0:
-                dd = (today / ath - 1) * 100
-                return (f"{_money(ath)}<div style='font-size:10px;font-weight:700;"
-                        f"color:{c['neg'] if dd < 0 else c['pos']};'>{dd:+.1f}%</div>")
-            return "—"
-
-        def _acc_row(label, n, today, ath, prem, up, total=False):
-            proj = today + prem + up
-            pct = (prem + up) / today * 100 if today else 0.0
-            return {"dot": None if total else dot_for(label), "total": total, "cells": [
-                (label, "left", c["text"], 800),
-                (str(n), "center", c["muted"], 600),
-                (_money(today), "right", c["text"], 700),
-                (_ath_cell(today, ath), "right", c["muted"], 600),
-                ("+" + _money(prem), "right", c["pos"], 700),
-                ("+" + _money(up), "right", c["pos"], 700),
-                (_money(proj), "right", c.get("accent", c["text"]), 800),
-                (f"+{pct:.1f}%", "right", c["pos"], 800),
-            ]}
-
-        _ihdrs = [("Account", "left"), ("Legs", "center"), ("Today", "right"), ("ATH", "right"),
-                  ("+ Premium", "right"), ("+ Upside", "right"), ("Projected", "right"), ("↑ %", "right")]
-        _irows = [_acc_row("IRA", n_ira, cap_ira, ath_ira, prem_i, up_i),
-                  _acc_row("LLC", n_llc, cap_llc, ath_llc, prem_l, up_l),
-                  _acc_row("WHEEL TOTAL", covered, wheel_today, 0, prem_t, up_t, total=True)]
-        st.markdown(account_summary(c, _ihdrs, _irows), unsafe_allow_html=True)
+        # ── Premium Estimator (5 cards) — replaces the old TOTAL PORTFOLIO hero + per-account
+        #    table as the headline; the detailed LLC/IRA/Total breakdown stays in the Summary below.
+        wcap = (((cells.get("ira", {}) or {}).get("wcap") or 0.0)
+                + ((cells.get("llc", {}) or {}).get("wcap") or 0.0))
+        # Current portfolio = the WHOLE book (all 5 accounts) — the sheet's "Grand Total" now,
+        # matching the Portfolio card — not just wheel + Rollover/Roth (which omits Individual).
+        grand_now = (((ty.get("Grand Total", {}) or {}).get("now") or 0.0)
+                     or (ext.get("cur_total") or 0.0) or grand_today)
+        st.markdown(_estimator(c, inc, legs, wcap, grand_now, prem_t, up_t),
+                    unsafe_allow_html=True)
 
         # ⬇ PDF — fill the reserved control-bar slot now that everything is computed
         try:

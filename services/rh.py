@@ -35,16 +35,91 @@ def is_configured() -> bool:
         return False
 
 
+# robin_stocks' public client id — same one the iPhone app uses for token refresh.
+_RH_CLIENT_ID = "c82SH0WZOsabOXGP2sxqcj34FxkvfnWRZBKlBjFS"
+# In-process cache of the LIVE token after an auto-refresh. The web has NO write-back
+# path to the RHSecret tab (that tab lives in the MAIN workbook; the sync web app only
+# reaches JPDataRepository), so a refreshed token is kept here for the life of the
+# Streamlit process — on restart we re-seed from the sheet. RH rotates the refresh
+# token on every refresh, so the rotated one is cached here to chain later refreshes
+# within the process instead of burning the sheet seed each time.
+_LIVE: dict = {}          # {access, refresh, device, exp_ms}
+
+
+def _now_ms() -> float:
+    import time
+    return time.time() * 1000.0
+
+
+def _refresh_access(refresh: str, device: str) -> dict | None:
+    """Renew the RH access token via grant_type=refresh_token (mirrors the iPhone's
+    RHClient.refreshAccess). Returns {access, refresh, device, exp_ms} on success, else
+    None. RH ROTATES the refresh token, so the returned refresh REPLACES the old one."""
+    if not (refresh and device):
+        return None
+    try:
+        import certifi
+        import requests
+        form = {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh,
+            "client_id": _RH_CLIENT_ID,
+            "device_token": device,
+            "scope": "internal",
+            "expires_in": "86400",
+        }
+        resp = requests.post("https://api.robinhood.com/oauth2/token/", data=form,
+                             headers={"Accept": "application/json"},
+                             verify=certifi.where(), timeout=20)
+        if resp.status_code != 200:
+            return None
+        j = resp.json()
+        access = str(j.get("access_token") or "").strip()
+        if not access:
+            return None
+        new_refresh = str(j.get("refresh_token") or "").strip() or refresh   # rotated
+        try:
+            ein = float(j.get("expires_in") or 0)
+        except (TypeError, ValueError):
+            ein = 0.0
+        return {"access": access, "refresh": new_refresh, "device": device,
+                "exp_ms": _now_ms() + ein * 1000.0}
+    except Exception:
+        return None
+
+
 def _seed_from_sheet() -> bool:
-    """Seed the robin_stocks session straight from the RHSecret tab's access token
-    (no MFA — same approach as the iPhone app). The token lives in the sheet, so a
-    refresh there is picked up on the next pull."""
+    """Seed the robin_stocks session with a LIVE access token (no MFA — same approach as
+    the iPhone). Prefers the in-process cache (set by a prior auto-refresh), else the
+    RHSecret-tab token. If that access token is expired or missing and we hold a refresh
+    + device token, AUTO-RENEW it first — otherwise the web silently falls back to the
+    stale CBOE feed (the '⚠ stale feed' problem)."""
     global _SESSION_SEEDED
     try:
         from services import gsheet
-        access = str(gsheet.rh_token().get("RH_ACCESS") or "").strip()
+        sheet = gsheet.rh_token()
     except Exception:
-        access = ""
+        sheet = {}
+
+    # Best creds: the cached (post-refresh) token first, else the sheet's.
+    access  = str(_LIVE.get("access")  or sheet.get("RH_ACCESS")  or "").strip()
+    refresh = str(_LIVE.get("refresh") or sheet.get("RH_REFRESH") or "").strip()
+    device  = str(_LIVE.get("device")  or sheet.get("RH_DEVICE")  or "").strip()
+    exp_ms  = _LIVE.get("exp_ms")
+    if exp_ms is None:
+        try:
+            exp_ms = float(str(sheet.get("RH_ACCESS_EXP") or "").strip() or 0)
+        except (TypeError, ValueError):
+            exp_ms = 0.0
+
+    # Renew when the access token is missing, or within 60s of its expiry.
+    expired = (not access) or bool(exp_ms and _now_ms() > exp_ms - 60_000)
+    if expired and refresh and device:
+        fresh = _refresh_access(refresh, device)
+        if fresh:
+            _LIVE.update(fresh)
+            access = fresh["access"]
+
     if not access:
         return False
     try:

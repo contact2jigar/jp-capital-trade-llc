@@ -17,6 +17,7 @@ import pandas as pd
 import streamlit as st
 
 from logic import monitor as engine
+from services import config_store
 from services import yahoo
 from ui import benchmark
 from ui.pages import command_center as cc
@@ -369,7 +370,11 @@ def _goalbar_card(pd: dict, P: dict) -> str:
     yr_frac = _year_frac()
     sep = f"<div style='border-top:1px solid {P['lsoft']};margin:2px 8px'></div>"
     yearly = f"{bar('YEARLY', ye, yg, yr_frac)}{sep}" if pd.get("yr_goal") else ""
-    return (f"<div class='ck-card ck-brkcard'>{_btag('🎯 GOALS', '47% AOR · 1.5% ATH', P)}"
+    wcap = pd.get("wheel_cap") or 0
+    third = f"Cap {_m(wcap)}" if wcap > 0 else "Base 70%"       # live wheel capital (the 30% base)
+    _wheel_pct = int(config_store.get("goals", "annual_target_pct", 30))   # from Config sheet
+    sub = f"Wheel {_wheel_pct}% · Deployed 38% · {third}"
+    return (f"<div class='ck-card ck-brkcard'>{_btag('🎯 GOALS', sub, P)}"
             f"{yearly}"
             f"{bar('MONTHLY', me, mg, mo_frac)}"
             f"{sep}"
@@ -674,15 +679,18 @@ def _portfolio_card(r: dict, ext: dict, P: dict) -> str:
     def fr(v):
         return min(v / grand_now, 1) if grand_now else 0
 
-    def row(name, ncol, val, barcol, detail, ytd=None):
-        # Per-account YTD % hugs the RIGHT of the detail line, under the $ value — parity with the
-        # iPhone PortfolioCard. Green/red, nil when the account has no YTD-Start config cell. (Dec 22)
+    def row(name, ncol, val, barcol, detail, ytd=None, ytd_gain=None):
+        # Per-account YTD hugs the RIGHT of the detail line, under the $ value — parity with the
+        # iPhone PortfolioCard. Shows "+$gain · +x.x% YTD"; green/red, nil when the account has no
+        # YTD-Start config cell. (% Dec 22; $ gain Dec 29)
         ytd_html = ""
         if ytd is not None:
             yc = P["green"] if ytd >= 0 else red
+            gain_part = (f"{'+' if ytd_gain >= 0 else ''}{_m(ytd_gain)} · "
+                         if ytd_gain is not None else "")
             ytd_html = (f"<span style='color:{yc};font-weight:700;font-size:10.5px;"
                         f"font-variant-numeric:tabular-nums;white-space:nowrap;margin-left:8px'>"
-                        f"{'+' if ytd >= 0 else ''}{ytd:.1f}% YTD</span>")
+                        f"{gain_part}{'+' if ytd >= 0 else ''}{ytd:.1f}% YTD</span>")
         return (f"<div style='margin-bottom:10px'>"
                 f"<div style='display:flex;justify-content:space-between;align-items:baseline;gap:8px'>"
                 f"<span style='color:{ncol};font-weight:600;font-size:13px;white-space:nowrap'>{name}</span>"
@@ -715,10 +723,17 @@ def _portfolio_card(r: dict, ext: dict, P: dict) -> str:
     def acct_ytd(now, start):
         return ((now - start) / start * 100) if (start and start > 0 and now > 0) else None
 
-    ytd_ira = acct_ytd(ira_now, ext.get("ytd_ira") or 0)
-    ytd_llc = acct_ytd(llc_now, ext.get("ytd_llc") or 0)
-    ytd_roll = acct_ytd(roll, ext.get("ytd_rollover") or 0)
-    ytd_roth = acct_ytd(roth, ext.get("ytd_roth") or 0)
+    def acct_gain(now, start):
+        return (now - start) if (start and start > 0 and now > 0) else None
+
+    s_ira, s_llc = ext.get("ytd_ira") or 0, ext.get("ytd_llc") or 0
+    s_roll, s_roth = ext.get("ytd_rollover") or 0, ext.get("ytd_roth") or 0
+    ytd_ira = acct_ytd(ira_now, s_ira)
+    ytd_llc = acct_ytd(llc_now, s_llc)
+    ytd_roll = acct_ytd(roll, s_roll)
+    ytd_roth = acct_ytd(roth, s_roth)
+    g_ira, g_llc = acct_gain(ira_now, s_ira), acct_gain(llc_now, s_llc)
+    g_roll, g_roth = acct_gain(roll, s_roll), acct_gain(roth, s_roth)
 
     sky, slate = P.get("blue"), P.get("steel", P["mut"])
     rows = [
@@ -726,13 +741,13 @@ def _portfolio_card(r: dict, ext: dict, P: dict) -> str:
         row("🏦 Vault", P["gold"], vault, P["gold"], f"{vp}% of ATH · reserve"),
         row("🛞 Wheel", P["orange"], wheel, P["orange"],
             f"{dep_p}% deployed · CC {cc_p}% / CSP {csp_p}% / Cash {cash_p}%"),
-        row("IRA", P["blue"], ira_now, P["blue"], acct_detail(ira_now, ira_ath), ytd_ira),
-        row("LLC", P["purple"], llc_now, P["purple"], acct_detail(llc_now, llc_ath), ytd_llc),
+        row("IRA", P["blue"], ira_now, P["blue"], acct_detail(ira_now, ira_ath), ytd_ira, g_ira),
+        row("LLC", P["purple"], llc_now, P["purple"], acct_detail(llc_now, llc_ath), ytd_llc, g_llc),
     ]
     if roll > 0:
-        rows.append(row("Rollover", sky, roll, sky, f"{pct(roll)}% · retirement", ytd_roll))
+        rows.append(row("Rollover", sky, roll, sky, f"{pct(roll)}% · retirement", ytd_roll, g_roll))
     if roth > 0:
-        rows.append(row("Roth", slate, roth, slate, f"{pct(roth)}% · retirement", ytd_roth))
+        rows.append(row("Roth", slate, roth, slate, f"{pct(roth)}% · retirement", ytd_roth, g_roth))
     if individual > 0:
         rows.append(row("Individual", P.get("teal", P["green"]), individual,
                         P.get("teal", P["green"]), f"{pct(individual)}% · taxable"))
@@ -778,7 +793,7 @@ def _portfolio_card(r: dict, ext: dict, P: dict) -> str:
                     f"font-variant-numeric:tabular-nums'>{vtext}</div></div>")
 
         # "You" is dropped — the big YTD % on the first line already is You; its tile now shows vs SPY.
-        lead_txt = f"{'▲' if lead >= 0 else '▼'}{abs(lead):.1f} pts"
+        lead_txt = f"{'▲' if lead >= 0 else '▼'} {abs(lead):.1f}%"
         sp_txt = f"{'+' if sp >= 0 else '-'}{abs(sp):.1f}%"
         qq_txt = f"{'+' if qq >= 0 else '-'}{abs(qq):.1f}%"
         bench_html = (
@@ -830,7 +845,7 @@ def _ytd_card(r: dict, ext: dict, P: dict, perf: dict | None = None) -> str:
     Start (Jan anchor) is set in the Z/AA config. `r`/`perf` are unused now (kept for the
     caller's signature)."""
     ext = ext or {}
-    tag = _btag("📅 THIS YEAR", "mirrors the sheet's computed block · IRA / LLC / Wheel + Retirement", P)
+    tag = _btag("📅 THIS YEAR", "live Now (matches Portfolio) · Wheel + Retirement + Taxable vs Jan-1", P)
     # Pure mirror of the sheet's COMPUTED S9:W15 block — Start / Now / Gain exactly as the sheet
     # has them (Jigar Nov 5: "it is not a simple match?"). NO override: do NOT swap Now for live
     # TradeLog capital and do NOT add the LEAP park to Start/Now — that drift is what made the
@@ -848,10 +863,52 @@ def _ytd_card(r: dict, ext: dict, P: dict, perf: dict | None = None) -> str:
                 _d["start"] = _d["start"] - _park
             if _d.get("now") is not None:
                 _d["now"] = _d["now"] - _park
+    # LIVE Now overlay (Dec 24 2026, rev Dec 24) — use the SAME source as the PORTFOLIO card
+    # (_recovery_live_accounts: RecoveryPortfolio holdings re-priced with live RH quotes + cash +
+    # options) and INCLUDE the Individual-TOD account in the Grand Total, so THIS YEAR and PORTFOLIO
+    # always show the identical standing (Jigar Dec 24: "PORTFOLIO is correct" — match it). Start
+    # stays the sheet's Jan anchor ($1,912,087, 4-account base); Individual adds to Now only (his
+    # "Individual acct = full-year YTD total" rule). Falls back to the CSV NowVal sum, then the
+    # sheet's own block, if the live read is empty (RH dormant / tab not pasted).
+    _liveacct = _recovery_live_accounts()
+    if not _liveacct:
+        try:
+            from services import gsheet as _gs
+            _liveacct = {k: v for k, v in (_gs.recovery_account_now() or {}).items() if v}
+        except Exception:
+            _liveacct = {}
+    _amap = (("IRA", "IRA"), ("LLC", "LLC"), ("Rollover", "ROLLOVER IRA"), ("Roth", "ROTH IRA"))
+    _live = {lab: _liveacct[key] for lab, key in _amap if _liveacct.get(key)}
+    _indiv = _liveacct.get("INDIVIDUAL-TOD") or 0.0
+    if _live:
+        for _lab, _nowv in _live.items():
+            _d = blk.get(_lab)
+            if _d:
+                _d["now"] = _nowv
+                _d["gain"] = (_nowv - _d["start"]) if _d.get("start") is not None else _d.get("gain")
+
+        def _livesum(members):
+            return sum((blk[m].get("now") or 0) for m in members if m in blk)
+
+        for _sub, _mem in (("Wheel Total", ["IRA", "LLC"]), ("Retirement Total", ["Rollover", "Roth"])):
+            _d = blk.get(_sub)
+            if _d and any(m in _live for m in _mem):
+                _d["now"] = _livesum(_mem)
+                if _d.get("start") is not None:
+                    _d["gain"] = _d["now"] - _d["start"]
+        if _indiv > 0:         # own row + folded into Grand Total, exactly like the PORTFOLIO card
+            blk["Individual"] = {"label": "Individual", "start": None, "now": _indiv, "gain": None}
+        _g = blk.get("Grand Total")
+        if _g and any(m in _live for m in ("IRA", "LLC", "Rollover", "Roth")):
+            _g["now"] = _livesum(["IRA", "LLC", "Rollover", "Roth"]) + (_indiv if _indiv > 0 else 0.0)
+            if _g.get("start") is not None:
+                _g["gain"] = _g["now"] - _g["start"]
     group_defs = [("Wheel", ["IRA", "LLC"], "Wheel Total"),
                   ("Retirement", ["Rollover", "Roth"], "Retirement Total")]
+    if "Individual" in blk and (blk["Individual"].get("now") or 0) > 0:
+        group_defs.append(("Taxable", ["Individual"], None))   # no subtotal — folds into Grand Total
     mono = 'font-family:"IBM Plex Mono",ui-monospace,monospace;'   # DOUBLE quotes inside style=''
-    accents = {"Wheel": P["blue"], "Retirement": P["purple"]}
+    accents = {"Wheel": P["blue"], "Retirement": P["purple"], "Taxable": P.get("teal", P["green"])}
     # Grid columns live in a scoped stylesheet so a media query can stack the two groups and
     # shrink the row on phones (inline styles can't carry media queries). .ytg = the two groups,
     # .ytr = one row (label · Start · Now · YTD Gain).
@@ -890,12 +947,12 @@ def _ytd_card(r: dict, ext: dict, P: dict, perf: dict | None = None) -> str:
 
     cols_html = []
     for gname, members, subtot in group_defs:
-        live = [(n, blk[n]) for n in members if n in blk and blk[n].get("now") is not None]
-        if not live:
+        grp = [(n, blk[n]) for n in members if n in blk and blk[n].get("now") is not None]
+        if not grp:
             continue
         acc = accents.get(gname, P["blue"])
-        body = header + "".join(row(n, d, acc) for n, d in live)
-        if subtot in blk:
+        body = ("" if subtot is None else header) + "".join(row(n, d, acc) for n, d in grp)
+        if subtot and subtot in blk:
             body += row(f"{gname} Total", blk[subtot], acc, kind="sub")
         cols_html.append(f"<div>{body}</div>")
     if not cols_html:
@@ -997,11 +1054,13 @@ def _premium_pivot_html(c: dict, roll, open_set) -> str:
     return f"{css}<div class='pvt'>{hd}{body}</div>"
 
 
-def _premium_collection_card(c: dict, tdf) -> str:
+def _premium_collection_card(c: dict, tdf, mo_target: float = 0.0) -> str:
     """📅 PREMIUM COLLECTION — IRA / LLC / TOT premium split per month, BOOKED (open date) next to
     REALIZED (close date), with a bold year-subtotal row at each year boundary and a grand total.
     Mirrors the iPhone PremiumCollectionCard dual view (same Profit Loss column; drops CASH/VAULT
-    and bought-LEAP debits via pl_rollup). '' when empty."""
+    and bought-LEAP debits via pl_rollup). When `mo_target` > 0, adds a this-month goal hero
+    (Collected / Target / Shortfall + % of goal) and a GOAL % column (open-date TOT vs target,
+    green ≥100 · gold ≥75 · orange below) — same source as the GOALS card. '' when empty."""
     try:
         ro = engine.pl_rollup(tdf, "Open Date")
         rc = engine.pl_rollup(tdf, "Close Date")
@@ -1026,6 +1085,8 @@ def _premium_collection_card(c: dict, tdf) -> str:
     keys = sorted(set(O) | set(C), key=lambda k: (k[0], mnum.get(k[1], 0)), reverse=True)
 
     pos, neg, mut = c["pos"], c["neg"], c["muted"]
+    GOLD, ORANGE = "#C9972B", "#D97A2B"            # goal-pace colors (read on both themes)
+    _has_goal = mo_target and mo_target > 0
 
     def num(v, strong=False):
         col = pos if v >= 0 else neg
@@ -1036,6 +1097,17 @@ def _premium_collection_card(c: dict, tdf) -> str:
         if e is None:
             return (f"<td class='pc-n' style='color:{mut}'>—</td>" * 3)
         return num(e["ira"], strong) + num(e["llc"], strong) + num(e["tot"], strong)
+
+    def goal_cell(e):
+        # GOAL % on the BOOKED (open-date) TOT vs the monthly target — matches iPhone default basis.
+        if not _has_goal:
+            return ""
+        if e is None:
+            return f"<td class='pc-n' style='color:{mut};border-left:1px solid {c['border_soft']}'>—</td>"
+        pct = e["tot"] / mo_target * 100
+        col = pos if pct >= 100 else (GOLD if pct >= 75 else ORANGE)
+        return (f"<td class='pc-n' style='color:{col};font-weight:800;"
+                f"border-left:1px solid {c['border_soft']}'>{pct:.0f}%</td>")
 
     def ysum(src, year):
         s = dict(ira=0.0, llc=0.0, tot=0.0)
@@ -1053,23 +1125,25 @@ def _premium_collection_card(c: dict, tdf) -> str:
             if e:
                 for f_ in ("ira", "llc", "tot"):
                     g[f_] += e[f_]
-        rows_html.append(f"<tr><td class='pc-m'>{k[1]} {k[0]}</td>{triple(o)}{triple(cc_)}</tr>")
+        rows_html.append(f"<tr><td class='pc-m'>{k[1]} {k[0]}</td>{triple(o)}{triple(cc_)}{goal_cell(o)}</tr>")
         if i == len(keys) - 1 or keys[i + 1][0] != k[0]:                 # year boundary
             yo, yc = ysum(O, k[0]), ysum(C, k[0])
             rows_html.append(f"<tr class='pc-yr'><td class='pc-m'>{k[0]}</td>"
-                             f"{triple(yo, True)}{triple(yc, True)}</tr>")
+                             f"{triple(yo, True)}{triple(yc, True)}{goal_cell(None)}</tr>")
 
     total = (f"<tr class='pc-tot'><td class='pc-m'>Total</td>"
-             f"{triple(gO, True)}{triple(gC, True)}</tr>")
+             f"{triple(gO, True)}{triple(gC, True)}{goal_cell(None)}</tr>")
 
     th = (f"position:sticky;top:0;z-index:2;background:{c['raised']};color:{mut};"
           f"font-size:10px;letter-spacing:.04em;text-transform:uppercase;font-weight:800;"
           f"padding:7px 10px;border-bottom:2px solid {c['border']};")
     sub = (f"background:{c['raised']};color:{mut};font-size:9px;letter-spacing:.03em;"
            f"font-weight:800;padding:4px 10px;border-bottom:2px solid {c['border']};text-align:right")
+    _goal_th = (f"<th style='{th}text-align:right;border-left:1px solid {c['border']}' rowspan='2'>Goal</th>"
+                if _has_goal else "")
     grp_row = (f"<tr><th style='{th}text-align:left' rowspan='2'>Month</th>"
                f"<th style='{th}text-align:right;border-left:1px solid {c['border']}' colspan='3'>Booked · open date</th>"
-               f"<th style='{th}text-align:right;border-left:1px solid {c['border']}' colspan='3'>Realized · close date</th></tr>")
+               f"<th style='{th}text-align:right;border-left:1px solid {c['border']}' colspan='3'>Realized · close date</th>{_goal_th}</tr>")
     sub_row = (f"<tr>"
                f"<th style='{sub};border-left:1px solid {c['border']}'>IRA</th><th style='{sub}'>LLC</th><th style='{sub}'>TOT</th>"
                f"<th style='{sub};border-left:1px solid {c['border']}'>IRA</th><th style='{sub}'>LLC</th><th style='{sub}'>TOT</th></tr>")
@@ -1089,10 +1163,42 @@ def _premium_collection_card(c: dict, tdf) -> str:
             f"<span style='font-size:13px;font-weight:800;letter-spacing:.4px;text-transform:uppercase;"
             f"color:{c['text']}'>📅 Premium Collection</span>"
             f"<span style='font-size:11px;color:{c['muted']}'>IRA · LLC · TOT per month — booked (open date) vs realized (close date)</span></div>")
+    # this-month goal hero (Collected / Target / Shortfall + % of goal) — matches the iPhone card
+    hero = ""
+    if _has_goal:
+        today = _dt.date.today()
+        cur_key = (today.year, _MONTHS[today.month - 1])
+        coll = float((O.get(cur_key) or {}).get("tot", 0.0))
+        pct = coll / mo_target * 100
+        short = mo_target - coll
+        fill = pos if pct >= 100 else (GOLD if pct >= 75 else ORANGE)
+        bar = max(0.0, min(100.0, pct))
+
+        def _hs(label, val, col):
+            return (f"<div style='flex:1'><div style='font-size:9px;font-weight:800;letter-spacing:.3px;"
+                    f"color:{mut}'>{label}</div>"
+                    f"<div style='font-size:18px;font-weight:800;color:{col}'>{val}</div></div>")
+
+        coll_str = ("$" + format(coll, ",.0f")) if coll >= 0 else ("-$" + format(abs(coll), ",.0f"))
+        short_lbl = "SHORTFALL" if short > 0 else "OVER"
+        short_val = ("$" if short > 0 else "+$") + format(abs(short), ",.0f")
+        hero = (f"<div style='border:1px solid {c['border']};border-radius:12px;background:{c['raised']};"
+                f"padding:14px 16px;margin:4px 0 2px'>"
+                f"<div style='display:flex;justify-content:space-between;align-items:baseline'>"
+                f"<span style='font-size:13px;font-weight:800;letter-spacing:.3px;color:{c['text']}'>"
+                f"{today.strftime('%B %Y').upper()}</span>"
+                f"<span style='font-size:13px;font-weight:800;color:{fill}'>{pct:.0f}% of goal</span></div>"
+                f"<div style='display:flex;gap:18px;margin:10px 0 9px'>"
+                f"{_hs('COLLECTED', coll_str, pos if coll >= 0 else neg)}"
+                f"{_hs('TARGET', '$' + format(mo_target, ',.0f'), c['text'])}"
+                f"{_hs(short_lbl, short_val, neg if short > 0 else pos)}</div>"
+                f"<div style='height:7px;border-radius:4px;background:{c['border_soft']};overflow:hidden'>"
+                f"<div style='height:100%;width:{bar:.0f}%;background:{fill};border-radius:4px'></div></div></div>")
+
     table = (f"{css}<div style='max-height:560px;overflow:auto;border-radius:12px'>"
              f"<table class='pc-tbl'><thead>{grp_row}{sub_row}</thead>"
              f"<tbody>{''.join(rows_html)}{total}</tbody></table></div>")
-    return head + table
+    return head + hero + table
 
 
 def _ccotm(df) -> dict:
@@ -1376,7 +1482,7 @@ def _cc_delta_map(stock: str, max_dte: int) -> dict:
     Powers the live-delta badge on the Covered Calls card (≈ assignment probability)."""
     try:
         from services import option_chain
-        cdf = option_chain.load_chain(stock, max_dte=max_dte, lo_band=0.02, hi_band=0.95, cboe_first=True)
+        cdf = option_chain.load_chain(stock, max_dte=max_dte, lo_band=0.02, hi_band=0.95, cboe_first=False)  # RH-first everywhere
     except Exception:
         return {}
     if cdf is None or getattr(cdf, "empty", True) or "type" not in cdf.columns:
@@ -2765,11 +2871,19 @@ def render(c: dict) -> None:
     _yrs = sorted(set(mdf["date"].dt.year), reverse=True) if (mdf is not None and not getattr(mdf, "empty", True)) else []
     _perf = "".join(_perf_grid(mdf, P, y) for y in _yrs)
     _perf_ytd_d = _perf_ytd(mdf, _dt.date.today().year)       # IRA/LLC YTD on the Performance basis
-    # YEARLY goal bar: GOAL = 1.5% of ATH per month → annual target; EARNED = actual YTD gain
-    # from the Performance tab (IRA+LLC, Jan → current month). Monthly/Weekly stay premium-based.
-    _ath_tot = (r["ira"].get("ath") or 0) + (r["llc"].get("ath") or 0)
-    if _ath_tot > 0 and _perf_ytd_d.get("ira") and _perf_ytd_d.get("llc"):
-        _pd["yr_goal"] = _ath_tot * 0.015 * 12
+    # GOALS (v3.0 parity with iPhone — FrameworkTargets.portfolioAOR): all three goals derive from
+    # live WHEEL capital (IRA+LLC, = total cap − vault) × Portfolio AOR. Rule 2.0: "30% of wheel
+    # capital ÷ 52". Yearly = AOR × wheel cap; Monthly = /12; Weekly = /52. (Was: Wk/Mo = 1.5% of ATH
+    # via monitor, Yr = ATH × 0.015 × 12; then briefly on TOTAL capital incl vault — fixed Dec 23.)
+    # EARNED stays as-is — Wk/Mo premium collected; Yearly = actual portfolio YTD gain (not premium).
+    _PORTFOLIO_AOR = config_store.get("goals", "annual_target_pct", 30) / 100.0   # from Config sheet (single source of truth); 30% default
+    _wcapT = sum((a.get("wcap") or 0) for a in (r["ira"], r["llc"]))   # wheel capital = cap − vault
+    _pd["wheel_cap"] = _wcapT                                           # for the GOALS subtitle
+    if _wcapT > 0:
+        _pd["yr_goal"] = _wcapT * _PORTFOLIO_AOR
+        _pd["mo_goal"] = _wcapT * _PORTFOLIO_AOR / 12
+        _pd["wk_goal"] = _wcapT * _PORTFOLIO_AOR / 52
+    if _perf_ytd_d.get("ira") and _perf_ytd_d.get("llc"):
         _park = (data.get("ext") or {}).get("park_llc") or 0        # match THIS YEAR Wheel Total (+ park)
         _pd["yr_earned"] = ((_perf_ytd_d["ira"][1] + _perf_ytd_d["llc"][1])
                             - (_perf_ytd_d["ira"][0] + _perf_ytd_d["llc"][0]) + _park)
@@ -2845,6 +2959,6 @@ def render(c: dict) -> None:
     # 📅 Premium Collection drill-down (Year → Month → Week → Account → Stock). Rendered with
     # st.html, not folded into the markdown above, so the <details> chevron tree and its CSS come
     # through verbatim (no markdown code-fence / LaTeX mangling).
-    _pc = _premium_collection_card(c, tdf)
+    _pc = _premium_collection_card(c, tdf, mo_target=_pd.get("mo_goal", 0.0) or 0.0)
     if _pc:
         st.html(_pc)

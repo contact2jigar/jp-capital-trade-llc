@@ -13,7 +13,7 @@ import streamlit as st
 # ── 2.0 — the 6 drawdown rules (n, emoji, name, the-rule) ──
 LESSONS = [
     (1, "🛡️", "Cash Vault",           "30% of all-time-high wheel capital, always in cash — never deployed."),
-    (2, "🎯", "Weekly Goal",          "No overtrading. Weekly goal = 18% of wheel capital ÷ 52. Hit it, then stop."),
+    (2, "🎯", "Weekly Goal",          "No overtrading. Weekly goal = 30% of wheel capital ÷ 52. Hit it, then stop."),
     (3, "🧮", "40-40-20 Rule",        "Core / Growth / Spec — never 100% one thing. Cluster caps hold."),
     (4, "🛟", "JP Put Hedge",         "Every Growth/AI put gets a 10Δ hedge — take it only if AOR after hedge ≥ 24–27%."),
     (5, "📐", "30Δ Rule",             "Every short call and short put ≥ 30Δ — always, never 15–20Δ."),
@@ -60,17 +60,17 @@ def render(c: dict) -> None:
 
 
 def _weekly_goal_desc(default: str) -> str:
-    """Live weekly goal = 18% of total (IRA+LLC) capital ÷ 52, from the cached board data.
+    """Live weekly goal = 30% of wheel (IRA+LLC) capital ÷ 52, from the cached board data.
     Falls back to the formula-only text if the board can't be loaded."""
     try:
         from ui.pages import command_center as cc
 
         data = cc.board_data()
         r = data["r"]
-        cap = (r["ira"].get("cap") or 0) + (r["llc"].get("cap") or 0)
-        wk = cap * 0.18 / 52
+        cap = (r["ira"].get("wcap") or 0) + (r["llc"].get("wcap") or 0)   # wheel capital (cap − vault)
+        wk = cap * 0.30 / 52
         if wk > 0:
-            return f"No overtrading. Weekly goal = ${wk:,.0f} (18% of wheel capital ÷ 52). Hit it, then stop."
+            return f"No overtrading. Weekly goal = ${wk:,.0f} (30% of wheel capital ÷ 52). Hit it, then stop."
     except Exception:
         pass
     return default

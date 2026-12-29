@@ -55,3 +55,26 @@ TABS: dict[str, str] = {
 def gid(tab: str) -> str:
     """gid for a named tab (KeyError if the name isn't registered above)."""
     return TABS[tab]
+
+
+# ── JPDataRepository — the 2nd workbook of clean, DB-ready tables (2027 reorg) ──────
+# Holds only harmless app settings/reference tables (Config, …) — NO trade data and NO
+# secrets — and is shared "Anyone with the link → Viewer", so the ID is safe to default
+# here. Override via Secrets (gsheet.data_repo_id) if the workbook is ever re-created.
+DATA_REPO_ID = str(
+    settings.get_secret("gsheet.data_repo_id", "1d1G3X6xtJOPkFKJZgz546JpFcM1UJiaBJ1RwsuH625U")
+).strip()
+
+# Logical table name → gid in JPDataRepository. Stable across copies.
+DATA_REPO_TABS: dict[str, str] = {
+    "config": "0",                      # module · key · value · type · updated · note
+    "portfolio_assets": "1125312654",   # account·symbol·shares·average_cost·assignment_strike·target_exit_price·last_px·updated
+    "portfolio_accounts": "1784876406", # account·cash·options_value·ath_value·ytd_start_value·ytd_year·updated
+    "portfolio_performance": "34916832", # row0 summary · row1 headers · monthly IRA·LLC·QQQ·SPY·Total (newest first)
+    "jp_strategy_trades": "1897791316",  # Date·Ticker·Acct·Leg·Open/Exp·Qty·Strike·Price·Credit/Cost·Base AOR·AOR After·Close Px·Leg P/L·Mult·Net P/L·Status
+}
+
+
+def data_repo_gid(tab: str) -> str:
+    """gid for a named JPDataRepository table (KeyError if not registered above)."""
+    return DATA_REPO_TABS[tab]

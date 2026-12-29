@@ -82,12 +82,14 @@ def _fetch_csv(url: str, retries: int = 3) -> str:
 
 
 @cached(TTL["gsheet"])
-def _read_grid_cached(gid: str) -> pd.DataFrame:
+def _read_grid_cached(gid: str, sheet_id: str = "") -> pd.DataFrame:
     """Cached inner: raises on failure so failures are NOT cached (st.cache_data
-    skips exceptions). Only a good read lands in the 120s cache."""
+    skips exceptions). Only a good read lands in the 120s cache. sheet_id defaults
+    to the main workbook; pass DATA_REPO_ID to read a JPDataRepository tab raw."""
     import csv
     import io
-    text = _fetch_csv(f"https://docs.google.com/spreadsheets/d/{_sheet.WORKBOOK_ID}"
+    sid = sheet_id or _sheet.WORKBOOK_ID
+    text = _fetch_csv(f"https://docs.google.com/spreadsheets/d/{sid}"
                       f"/export?format=csv&gid={gid}")
     rows = list(csv.reader(io.StringIO(text)))                      # csv module handles ragged + quotes
     if not rows:
@@ -96,11 +98,12 @@ def _read_grid_cached(gid: str) -> pd.DataFrame:
     return pd.DataFrame([x + [""] * (w - len(x)) for x in rows]).fillna("")
 
 
-def read_grid(gid: str) -> pd.DataFrame:
+def read_grid(gid: str, sheet_id: str = "") -> pd.DataFrame:
     """Raw ragged grid for a tab. Retries; only successful reads are cached, so a
-    transient Google rate-limit no longer bricks the page. Empty frame on failure."""
+    transient Google rate-limit no longer bricks the page. Empty frame on failure.
+    sheet_id defaults to the main workbook; pass DATA_REPO_ID for a repo tab."""
     try:
-        return _read_grid_cached(gid)
+        return _read_grid_cached(gid, sheet_id)
     except Exception as e:
         globals()["_LAST_GRID_ERROR"] = f"{type(e).__name__}: {e}"
         return pd.DataFrame()
@@ -112,9 +115,10 @@ def monitorboard() -> pd.DataFrame:
 
 
 def performance() -> pd.DataFrame:
-    """The Performance tab as a raw grid: row0 = IRA/LLC/SPY/QQQ/Total summary,
-    row1 = column headers, rows 2+ = monthly IRA·LLC·SPY·QQQ·Total (newest first)."""
-    return read_grid(_sheet.gid("performance"))
+    """The PortfolioPerformance table (JPDataRepository, 2027 reorg) as a raw grid:
+    row0 = IRA/LLC/SPY/QQQ/Total summary, row1 = column headers, rows 2+ = monthly
+    IRA·LLC·SPY·QQQ·Total (newest first). Same shape as the old main-workbook tab."""
+    return read_grid(_sheet.data_repo_gid("portfolio_performance"), _sheet.DATA_REPO_ID)
 
 
 def scoreboard() -> pd.DataFrame:
@@ -124,10 +128,81 @@ def scoreboard() -> pd.DataFrame:
 
 
 def recoveryportfolio() -> pd.DataFrame:
-    """The RecoveryPortfolio tab as a raw grid — pasted from the web Fidelity-CSV
-    tool. row0 = headers (Account·Stock·Shares·AvgCost·NowPx·NowVal·AtAvgVal),
-    then one row per holding + CASH/OPTIONS rows per account."""
-    return read_grid(_sheet.gid("recoveryportfolio"))
+    """SYNTHESIZED from the JPDataRepository PortfolioAssets + PortfolioAccounts tables
+    (2027 reorg), repriced LIVE, into the legacy 10-col grid every consumer already reads:
+      row0 = Account·Stock·Shares·AvgCost·NowPx·NowVal·AtAvgVal·AssignCost·ATH·PremCollected
+    then one row per holding + a CASH / OPTIONS row per account (so totals still tie).
+    NowPx is the live quote (fallback = avg cost); AtAvgVal = shares × avg; PremCollected
+    is dropped (left blank). This keeps recovery_avg_cost / recovery_account_now / the
+    Recovery, Rollover and Projection pages working unchanged off the new source."""
+    header = ["Account", "Stock", "Shares", "AvgCost", "NowPx", "NowVal",
+              "AtAvgVal", "AssignCost", "ATH", "PremCollected"]
+
+    def _num(x):
+        try:
+            return float(str(x).replace("$", "").replace(",", "").strip())
+        except (ValueError, TypeError):
+            return 0.0
+
+    try:
+        assets = read_published_csv(_sheet.DATA_REPO_ID, _sheet.data_repo_gid("portfolio_assets"))
+        accts = read_published_csv(_sheet.DATA_REPO_ID, _sheet.data_repo_gid("portfolio_accounts"))
+    except Exception:
+        return pd.DataFrame([header])
+    if assets is None or assets.empty:
+        return pd.DataFrame([header])
+
+    # Per-account cash / options / ATH (and a stable account order).
+    cash: dict = {}
+    opt: dict = {}
+    ath: dict = {}
+    acct_order: list = []
+    if accts is not None and not accts.empty:
+        for _, r in accts.iterrows():
+            a = str(r.get("account", "")).strip()
+            if not a:
+                continue
+            if a not in acct_order:
+                acct_order.append(a)
+            cash[a] = _num(r.get("cash"))
+            opt[a] = _num(r.get("options_value"))
+            ath[a] = _num(r.get("ath_value"))
+
+    # Live quotes (rh's own cache keeps this cheap); fall back to avg cost when a quote is missing.
+    syms = tuple(sorted({str(r.get("symbol", "")).strip().upper()
+                         for _, r in assets.iterrows() if str(r.get("symbol", "")).strip()}))
+    live: dict = {}
+    if syms:
+        try:
+            from services import rh
+            live = {k: (v or {}).get("price") for k, v in rh.extended_quotes(syms).items()}
+        except Exception:
+            live = {}
+
+    rows = [header]
+    seen: list = []
+    for _, r in assets.iterrows():
+        a = str(r.get("account", "")).strip()
+        sym = str(r.get("symbol", "")).strip()
+        if not a or not sym:
+            continue
+        if a not in seen:
+            seen.append(a)
+        sh = _num(r.get("shares"))
+        avg = _num(r.get("average_cost"))
+        # live quote first; last_px (last-close snapshot, refreshed on each CSV upload) when RH is
+        # dormant — markets closed / after-hours / stale token — so NowVal never collapses to at-cost.
+        px = live.get(sym.upper()) or _num(r.get("last_px")) or avg
+        rows.append([a, sym, r.get("shares", ""), r.get("average_cost", ""),
+                     f"{px}", f"{sh * px}", f"{sh * avg}",
+                     r.get("assignment_strike", ""), ath.get(a, ""), ""])
+    # CASH / OPTIONS per account so each account's portfolio total still ties out.
+    for a in (acct_order or seen):
+        if cash.get(a):
+            rows.append([a, "CASH", "", "", "", f"{cash[a]}", f"{cash[a]}", "", ath.get(a, ""), ""])
+        if opt.get(a):
+            rows.append([a, "OPTIONS", "", "", "", f"{opt[a]}", f"{opt[a]}", "", ath.get(a, ""), ""])
+    return pd.DataFrame(rows)
 
 
 def recovery_avg_cost() -> dict:
@@ -311,6 +386,25 @@ def monitor_externals() -> dict:
     # Rollover Monitor ladder triggers — optional Config cells; code falls back to 7 / 20 if absent.
     out["rotation_trigger_pct"] = kv_num("rotation trigger", "rotation trigger %", "qqq trigger", "qqq drawdown trigger") or 0.0
     out["step_up_pct"] = kv_num("step-up trigger", "step up trigger", "step-up trigger %", "stock trigger", "stock gain trigger") or 0.0
+
+    # PortfolioAccounts (JPDataRepository, 2027 reorg) is now the source of truth for per-account
+    # ATH + YTD-start; overlay it over the legacy Z/AA cells so those rows can leave the main sheet.
+    # (Singletons — QQQ/SPY shares, LEAP, grand ATH, triggers — still come from Z/AA until moved to Config.)
+    try:
+        pa = read_published_csv(_sheet.DATA_REPO_ID, _sheet.data_repo_gid("portfolio_accounts"))
+    except Exception:
+        pa = None
+    if pa is not None and not pa.empty:
+        _athk = {"IRA": "ath_ira", "LLC": "ath_llc", "ROLLOVER IRA": "ath_rollover", "ROTH IRA": "ath_roth"}
+        _ytdk = {"IRA": "ytd_ira", "LLC": "ytd_llc", "ROLLOVER IRA": "ytd_rollover", "ROTH IRA": "ytd_roth"}
+        for _, rr in pa.iterrows():
+            a = str(rr.get("account", "")).strip().upper()
+            av, yv = num(rr.get("ath_value")), num(rr.get("ytd_start_value"))
+            if a in _athk and av:
+                out[_athk[a]] = av
+            if a in _ytdk and yv:
+                out[_ytdk[a]] = yv
+
     out["vix"] = num(cell(2, 29))                 # AD3
     out["vix_chg"] = num(cell(3, 29))             # AD4
     trend = cell(7, 29)                            # AD8
@@ -371,8 +465,9 @@ def tradelog() -> pd.DataFrame:
 
 
 def tradelog_jp() -> pd.DataFrame:
-    """The TradeLogJPStrategy tab — JP Dual Hedge legs (CSP + JP Put/Call Hedge)."""
-    return read_published_csv(_sheet.WORKBOOK_ID, _sheet.gid("tradelogjp"))
+    """The JPStrategyTrades table (JPDataRepository, 2027 reorg) — JP Dual Hedge legs
+    (CSP + JP Put/Call Hedge). Same columns as the old main-workbook TradeLogJPStrategy."""
+    return read_published_csv(_sheet.DATA_REPO_ID, _sheet.data_repo_gid("jp_strategy_trades"))
 
 
 @cached(TTL["price"])        # short TTL so a token refresh in the sheet is picked up quickly

@@ -215,7 +215,7 @@ def _impact(c: dict, r: dict, df: pd.DataFrame, cfg: dict) -> None:
                 # wide table scrolls instead of clipping at intermediate widths.
                 st.markdown("##### 📅 Where the year actually stands &nbsp;"
                             "<span style='color:#8a97a6;font-size:11px;font-weight:400'>"
-                            "live from the sheet — the Grand Total is today's real base</span>",
+                            "live account values (matches iPhone) vs Jan-1 start — Grand Total is today's real base</span>",
                             unsafe_allow_html=True)
                 st.html(f"<div style='overflow-x:auto'>{_reality_html(c, r, cfg)}</div>")
 

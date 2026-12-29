@@ -210,47 +210,86 @@ def render(c: dict) -> None:
                 continue
             sh = 100 * p["qty"]
             key = f"{p['stock']}|{p['acct']}"
-            basis = p["strike"] if ("CALL" in p["opt"] and p["strike"] > 0) else p["cur"]
+            is_cc = "CALL" in p["opt"] and p["strike"] > 0
+            basis = p["strike"] if is_cc else p["cur"]
             if key in groups:
                 gpr = groups[key]
                 tot = gpr["shares"] + sh
                 gpr["defexit"] = (gpr["defexit"] * gpr["shares"] + basis * sh) / tot if tot else basis
                 gpr["shares"] = tot
                 gpr["cur"] = p["cur"]
+                if is_cc:
+                    gpr["cc_sh"] += sh
+                    gpr["cc_sum"] += p["strike"] * sh
             else:
-                groups[key] = dict(stock=p["stock"], acct=p["acct"], shares=sh, cur=p["cur"], defexit=basis)
+                groups[key] = dict(stock=p["stock"], acct=p["acct"], shares=sh, cur=p["cur"],
+                                   defexit=basis, cc_sh=(sh if is_cc else 0.0),
+                                   cc_sum=(p["strike"] * sh if is_cc else 0.0))
         gkeys = sorted(groups, key=lambda k: (groups[k]["stock"], groups[k]["acct"]))
 
-        # Editable "Exit prices" table — one row per stock·account, user sets the exit.
+        # Editable "Exit prices" — iPhone-parity: one compact row per stock·account with − / +
+        # steppers (native number_input), AVG (red when underwater), CALL ceiling (amber when the
+        # exit tops it), and a live RECOV column — replaces the plain data-editor grid.
         st.markdown("#### ✏️ Exit prices")
-        st.caption("set where each stock exits · recovery reprojects live · one row per stock · account")
-        base_rows = [{"Stock": groups[k]["stock"], "Acct": groups[k]["acct"],
-                      "Shares": int(groups[k]["shares"]), "Current": round(groups[k]["cur"], 2),
-                      "Exit": round(groups[k]["defexit"], 2)} for k in gkeys]
-        base_df = pd.DataFrame(base_rows)
-        ca, cb = st.columns([5, 1])
-        with cb:
-            if st.button("↺ Reset", key="pj_custom_reset", help="Clear your custom exits back to the written strikes"):
-                st.session_state.pop("pj_editor", None)
-                st.rerun()
-        edited = ca.data_editor(
-            base_df, key="pj_editor", hide_index=True, num_rows="fixed", use_container_width=True,
-            disabled=["Stock", "Acct", "Shares", "Current"],
-            column_config={
-                "Stock": st.column_config.TextColumn("Stock", width="small"),
-                "Acct": st.column_config.TextColumn("Acct", width="small"),
-                "Shares": st.column_config.NumberColumn("Shares", format="%d"),
-                "Current": st.column_config.NumberColumn("Current", format="$%.0f"),
-                "Exit": st.column_config.NumberColumn("Exit price", format="$%.2f", min_value=0.0, step=1.0,
-                                                      help="where this stock exits · edit me"),
-            })
-        exits = [max(0.0, _num(v)) for v in edited["Exit"].tolist()]
-        for k, ex in zip(gkeys, exits):
+        hdr_l, hdr_r = st.columns([5, 1], vertical_alignment="center")
+        hdr_l.caption("nudge with − / + or type · held until Reset · recovery reprojects live · one row per stock · account")
+        if hdr_r.button("↺ Reset", key="pj_custom_reset", help="Clear your custom exits back to the written strikes"):
+            for k in gkeys:
+                st.session_state.pop(f"pj_exit_{k}", None)
+            st.rerun()
+
+        avgmap = gsheet.recovery_avg_cost()
+        # Ink/primary text inherits the Streamlit theme (works in Light AND Dark); only semantic
+        # accents are hardcoded. BL/GD = acct badge, RD = underwater, GN = recovery, MU = muted.
+        BL, GD, RD, GN, MU = "#3b82f6", "#d4a017", "#ef4444", "#22c55e", "#8b93a1"
+        W = [3.1, 1.0, 1.0, 2.4, 1.5]   # STOCK · AVG · CALL · EXIT · RECOV
+
+        def _hcell(txt, align="right"):
+            return (f"<div style='font-size:10px;font-weight:700;color:{MU};text-align:{align};"
+                    f"letter-spacing:.3px'>{txt}</div>")
+        hc = st.columns(W, vertical_alignment="center")
+        for col, (txt, al) in zip(hc, [("STOCK", "left"), ("AVG", "right"), ("CALL", "right"),
+                                       ("EXIT  −  ·  +", "center"), ("RECOV", "right")]):
+            col.markdown(_hcell(txt, al), unsafe_allow_html=True)
+
+        for k in gkeys:
             gpr = groups[k]; sh = gpr["shares"]; cur = gpr["cur"]
+            ccstrike = (gpr["cc_sum"] / gpr["cc_sh"]) if gpr.get("cc_sh") else None
+            avg = avgmap.get((gpr["stock"], gpr["acct"]))
+            step = 1.0 if cur < 50 else 5.0
+            ekey = f"pj_exit_{k}"
+            if ekey not in st.session_state:
+                st.session_state[ekey] = float(round(gpr["defexit"]))
+            rc_ = st.columns(W, vertical_alignment="center")
+            badge = BL if gpr["acct"] == "IRA" else GD
+            rc_[0].markdown(
+                f"<div style='line-height:1.15'>"
+                f"<span style='font-weight:800;font-size:13px'>{gpr['stock']}</span> "
+                f"<span style='font-weight:700;color:{badge};font-size:10px'>{gpr['acct']}</span><br>"
+                f"<span style='color:{MU};font-size:10px'>{int(sh)}sh</span> "
+                f"<span style='font-weight:700;font-size:11px'>${cur:,.0f}</span></div>",
+                unsafe_allow_html=True)
+            acol = RD if (avg and cur < avg) else MU
+            rc_[1].markdown(f"<div style='text-align:right;color:{acol};font-size:11.5px'>"
+                            f"{('$'+format(avg,',.0f')) if avg else '—'}</div>", unsafe_allow_html=True)
+            ex = max(0.0, float(rc_[3].number_input(
+                "exit", min_value=0.0, step=step, key=ekey,
+                label_visibility="collapsed", format="%.0f")))
+            # compare against the DISPLAYED (rounded) strike so a whole-dollar exit that equals a
+            # fractional strike isn't falsely flagged as over-the-call.
+            over = ccstrike is not None and ex > round(ccstrike) + 0.01
+            ccol = GD if over else MU
+            cwt = "800" if over else "500"
+            rc_[2].markdown(f"<div style='text-align:right;color:{ccol};font-weight:{cwt};font-size:11.5px'>"
+                            f"{('$'+format(ccstrike,',.0f')) if ccstrike is not None else '—'}</div>",
+                            unsafe_allow_html=True)
             recov = max(0.0, (ex - cur)) * sh
+            rc_[4].markdown(f"<div style='text-align:right;color:{GN if recov>0 else MU};"
+                            f"font-weight:800;font-size:12px'>"
+                            f"{('+$'+format(recov,',.0f')) if recov>0 else '—'}</div>", unsafe_allow_html=True)
             rec[gpr["acct"]] = rec.get(gpr["acct"], 0.0) + recov
             today = cur * sh; proj = ex * sh
-            note = "Room" if ex > cur else "Flat"
+            note = "Called" if over else ("Room" if ex > cur else "Flat")
             lines.append((gpr["stock"], gpr["acct"], "C", cur, gpr["defexit"], ex, ex, today, proj, recov, note, sh))
     else:
         for p in poss:

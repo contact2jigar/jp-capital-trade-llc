@@ -18,7 +18,8 @@ def rules_card(c: dict, lead: str, steps: list[tuple[str, str]],
     blue = c.get("blue", "#3b82f6")
 
     lead_html = (f"<div style='border-left:4px solid {pos};background:{pos}14;border-radius:8px;"
-                 f"padding:11px 14px;margin:14px 0 4px;font-size:13px;color:{text};line-height:1.6'>{lead}</div>")
+                 f"padding:11px 14px;margin:14px 0 4px;font-size:13px;color:{text};line-height:1.6'>{lead}</div>"
+                 if lead else "")   # empty lead → no blurb box, just the numbered steps
 
     hdr = (f"<div style='display:flex;align-items:baseline;gap:10px;border-left:4px solid {blue};"
            f"padding:4px 0 4px 12px;margin:14px 0 6px'>"

@@ -58,7 +58,7 @@ def _this_friday() -> date:
 @st.cache_data(ttl=120, show_spinner=False)
 def _call_deltas(stock: str, max_dte: int) -> dict:
     """{(dte, strike) → call delta} from the live chain, for looking up a specific CC's delta."""
-    df = option_chain.load_chain(stock, max_dte=max_dte + 7, cboe_first=True)
+    df = option_chain.load_chain(stock, max_dte=max_dte + 7, cboe_first=False)  # RH-first everywhere
     if df is None or df.empty or "type" not in df.columns:
         return {}
     calls = df[df["type"] == "call"]

@@ -928,10 +928,10 @@ def render(c: dict) -> None:
     layout = "By Expiry"                                    # Layout selector removed — always By Expiry (Jigar Nov 29)
     # label ON TOP (like "Pricing"), checkbox UNDER it, no emoji (Jigar Nov 29)
     cx.markdown(f"<div style='font-size:0.875rem;color:{c.get('text', '#e6e6e6')};"
-                f"margin-bottom:0.3rem;white-space:nowrap;'>CBOE only</div>", unsafe_allow_html=True)
-    cboe_only = cx.checkbox("CBOE only", value=True, key="rec_cboe", label_visibility="collapsed",
-                            help="Skip Robinhood's slow per-contract pull — use the fast bulk CBOE feed "
-                                 "(one request, real delta, ~15-min delayed). Uncheck for RH live prices (slower).")
+                f"margin-bottom:0.3rem;white-space:nowrap;'>Use CBOE</div>", unsafe_allow_html=True)
+    cboe_only = cx.checkbox("Use CBOE", value=False, key="rec_cboe", label_visibility="collapsed",
+                            help="Default is RH live (accurate, incl. after hours). Check to use the fast bulk "
+                                 "CBOE feed instead (one request, real delta, ~15-min delayed; can go stale).")
     pricing = cp.segmented_control("Pricing", ["Bid", "Mid"], default="Bid", key="rec_pricing",
                                    help="Bid = the credit you actually collect (default) · "
                                         "Mid = (bid+mid)/2 blend — a step above bid, more optimistic") or "Bid"

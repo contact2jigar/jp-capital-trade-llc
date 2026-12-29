@@ -109,7 +109,8 @@ def _expiry_fridays(n: int = 6) -> list[tuple[str, str]]:
             iso = exp.isoformat()
             if iso not in seen:                   # a rolled-back Friday can't collide, but guard anyway
                 seen.add(iso)
-                out.append((iso, exp.strftime("%b %d")))
+                dte = (exp - date.today()).days
+                out.append((iso, f"{exp.strftime('%b %d')} ({dte}d)"))   # date + days, app-consistent
             d += timedelta(days=7)
         else:
             d += timedelta(days=1)
@@ -234,14 +235,23 @@ def _sell_px(r, use_mid: bool) -> float:
     return (bid + mid) / 2
 
 
+@st.cache_data(ttl=60, show_spinner=False)    # live RH last price — cached 60s so a radio pick doesn't
+def _live_price(ticker: str) -> float | None: # re-hit the network per ticker; still refreshes each minute
+    return rh.get_price(ticker)
+
+
+@st.cache_data(ttl=600, show_spinner=False)   # cache the pulled chain so a radio pick (= Streamlit
+                                              # rerun) reuses it; "▶ Go" clears the cache for a fresh pull
 def _candidates(ticker: str, targets: list[tuple[str, int]], lo: float, hi: float, is_mega: bool,
-                put_d: float = HEDGE_DELTA, call_d: float = HEDGE_DELTA, use_mid: bool = False
-                ) -> tuple[float, float, float, list[dict]]:
+                put_d: float = HEDGE_DELTA, call_d: float = HEDGE_DELTA, use_mid: bool = False,
+                live_rh: bool = False) -> tuple[float, float, float, list[dict]]:
     """(spot, prev_close, chg_pct, rows) — each row = a short PUT in the Δ band plus its
     paired PUT + CALL hedges and the barbell AOR math (now computed for Mega too).
-    `targets` = [(expiry-iso, target-dte)] — each picked expiry maps to the nearest chain DTE."""
+    `targets` = [(expiry-iso, target-dte)] — each picked expiry maps to the nearest chain DTE.
+    live_rh=True pulls the WHOLE chain from Robinhood (live, accurate after hours) instead of
+    the ~15-min-delayed CBOE feed — which goes stale on less-liquid names (COHR/WDC)."""
     max_dte = max((d for _, d in targets), default=28)
-    df = option_chain.load_chain(ticker, max_dte=max_dte + 10, cboe_first=True)
+    df = option_chain.load_chain(ticker, max_dte=max_dte + 10, cboe_first=not live_rh)
     if df.empty or "type" not in df.columns:
         return 0.0, 0.0, 0.0, []
     spot = float(df["spot"].iloc[0]) if "spot" in df.columns else 0.0
@@ -285,7 +295,7 @@ def _candidates(ticker: str, targets: list[tuple[str, int]], lo: float, hi: floa
             aor_bb = (csp_pricing.aor(prem - pc - cc, k, dte) or 0.0) if (ph or ch) else base_aor
             rows.append({
                 "week": max(1, round(dte / 7)), "dte": dte, "exp": exp_iso, "strike": k, "delta": d, "prem": prem,
-                "oi": int(_num(r.get("oi"))), "base_aor": base_aor,
+                "oi": int(_num(r.get("oi"))), "vol": int(_num(r.get("volume"))), "base_aor": base_aor,
                 "ph": ph, "ch": ch, "aor_put": aor_put, "aor_bb": aor_bb,
                 "net_kept": (prem - pc - cc) * 100, "hedge_ladder": hl,
             })
@@ -298,14 +308,15 @@ def _candidates(ticker: str, targets: list[tuple[str, int]], lo: float, hi: floa
     return spot, prev, chg, rows
 
 
+@st.cache_data(ttl=600, show_spinner=False)   # cache so a radio pick (rerun) reuses the chain; Go clears
 def _cc_candidates(ticker: str, targets: list[tuple[str, int]], lo: float, hi: float,
-                   use_mid: bool = False
+                   use_mid: bool = False, live_rh: bool = False
                    ) -> tuple[float, float, float, list[dict]]:
     """(spot, prev_close, chg_pct, rows) — COVERED-CALL picker: each row = a CALL in the Δ band
     you could WRITE against shares you own. Premium = bid (the credit you collect); AOR on the
     strike (the called-away price). No hedges, no barbell — just the call chain + income math."""
     max_dte = max((d for _, d in targets), default=28)
-    df = option_chain.load_chain(ticker, max_dte=max_dte + 10, cboe_first=True)
+    df = option_chain.load_chain(ticker, max_dte=max_dte + 10, cboe_first=not live_rh)
     if df.empty or "type" not in df.columns:
         return 0.0, 0.0, 0.0, []
     spot = float(df["spot"].iloc[0]) if "spot" in df.columns else 0.0
@@ -360,11 +371,11 @@ def _render_cc(c: dict, tk: str, targets: list[tuple[str, int]], lo: float, hi: 
     """Covered-call picker — one ticker: banner + a flat CALL table (strike · Δ · OTM% · prem · AOR)."""
     gray = c["muted"]
     with st.spinner(f"Loading {tk}…"):
-        spot, prev, chg, rows = _cc_candidates(tk, targets, lo, hi, use_mid)
+        spot, prev, chg, rows = _cc_candidates(tk, targets, lo, hi, use_mid, live_rh)
         _os, rsi, _bb, pctb, lowbb = _oversold(tk)
     live_on = False
     if live_rh:
-        rh_px = rh.get_price(tk)
+        rh_px = _live_price(tk)
         if rh_px and rh_px > 0:
             spot = rh_px
             if prev:
@@ -527,13 +538,14 @@ def _turbo_ladder(side: pd.DataFrame, deltas: list[float], sel_d: float, spot: f
     return rows
 
 
+@st.cache_data(ttl=600, show_spinner=False)   # cache so a flight-picker radio (rerun) reuses the chain; Go clears
 def _turbo_candidates(ticker: str, targets: list[tuple[str, int]], sell_d: float, buy_d: float,
                       use_mid: bool) -> tuple[float, float, float, list[dict]]:
     """(spot, prev, chg, rows) — one row PER EXPIRY, each carrying a SELL-put ladder and a BUY-call
     ladder (a few strikes each) plus the net-credit math for the selected deltas. The short-put
     premium finances the long call; a positive NET is the credit you keep."""
     max_dte = max((d for _, d in targets), default=TURBO_DTE_TARGET)
-    df = option_chain.load_chain(ticker, max_dte=max_dte + 25, cboe_first=True)
+    df = option_chain.load_chain(ticker, max_dte=max_dte + 25, cboe_first=False)  # RH-first everywhere
     if df.empty or "type" not in df.columns:
         return 0.0, 0.0, 0.0, []
     spot = float(df["spot"].iloc[0]) if "spot" in df.columns else 0.0
@@ -802,11 +814,15 @@ def _render_hedge(c: dict) -> None:
     live_rh = c3.checkbox("⚡ Live RH price", value=False, key="csp_live_rh",
                           help="Show the live Robinhood last price instead of the ~15-min delayed CBOE spot")
 
-    # Real expiry Fridays instead of week buckets (Jigar Nov 17: dates are easier to read). Default ≈ 2/3/4w out.
+    # Real expiry Fridays instead of week buckets (Jigar Nov 17: dates are easier to read).
+    # Default to a SINGLE expiry — the one nearest 30 DTE without going over (Jigar Dec 26:
+    # don't pre-select a spread of dates; pick ~30d and I'll add more myself).
     fridays = _expiry_fridays(6)
     exp_opts = [iso for iso, _ in fridays]
     exp_lbl = dict(fridays)
-    exp_default = exp_opts[1:4] if len(exp_opts) >= 4 else exp_opts
+    _dte = lambda iso: (date.fromisoformat(iso) - date.today()).days
+    _le30 = [iso for iso in exp_opts if _dte(iso) <= 30]
+    exp_default = [max(_le30, key=_dte)] if _le30 else (exp_opts[:1] or [])
 
     with st.form("csp_band", border=False):
         if is_call:
@@ -817,7 +833,7 @@ def _render_hedge(c: dict) -> None:
                               format_func=lambda x: exp_lbl.get(x, x), key="csp_exps")
         dmin = cb.number_input("Min Δ", min_value=0.01, max_value=0.95, value=0.20,
                                step=0.01, format="%.2f", key="csp_dmin")
-        dmax = cd.number_input("Max Δ", min_value=0.01, max_value=0.95, value=0.30,
+        dmax = cd.number_input("Max Δ", min_value=0.01, max_value=0.95, value=0.45,
                                step=0.01, format="%.2f", key="csp_dmax")
         if is_call:
             put_d = call_d = HEDGE_DELTA                      # no hedges in the covered-call picker
@@ -843,10 +859,6 @@ def _render_hedge(c: dict) -> None:
     if tickers and is_call:
         st.caption(f"Covered-call Δ {lo:.2f}–{hi:.2f} · premium = **{px_lbl}** you collect · AOR on the strike "
                    f"(the called-away price) · no hedges · CBOE feed (~15-min delayed)")
-    elif tickers:
-        st.caption(f"Short PUT Δ {lo:.2f}–{hi:.2f} · premium = **{px_lbl}** · PUT hedge ≈{put_d:.2f}Δ (below short) · "
-                   f"CALL hedge ≈{call_d:.2f}Δ (above spot), buy @ mid · AOR-after-PUT floor {FLOOR:.0f}% · "
-                   f"CALL hedge only when **oversold @ lower BB** · Mega hedges shown (caution-flagged) · CBOE feed (~15-min delayed)")
 
     for tk in tickers:
         if is_call:                                   # covered-call picker path (no hedges, no barbell)
@@ -854,11 +866,11 @@ def _render_hedge(c: dict) -> None:
             continue
         is_mega = tk in MEGA
         with st.spinner(f"Loading {tk}…"):
-            spot, prev, chg, rows = _candidates(tk, targets, lo, hi, is_mega, put_d, call_d, use_mid)
+            spot, prev, chg, rows = _candidates(tk, targets, lo, hi, is_mega, put_d, call_d, use_mid, live_rh)
             osold, rsi, below_bb, pctb, lowbb = _oversold(tk)   # run for Mega too — hedges now shown
         live_on = False
-        if live_rh:                                   # swap in the live Robinhood last price
-            rh_px = rh.get_price(tk)
+        if live_rh:                                   # swap in the live Robinhood last price (60s-cached)
+            rh_px = _live_price(tk)
             if rh_px and rh_px > 0:
                 spot = rh_px
                 if prev:
@@ -905,7 +917,7 @@ def _render_hedge(c: dict) -> None:
                 f"border-radius:10px 10px 0 0;border-bottom:none;padding:10px 15px;margin-top:16px;"
                 f"display:flex;align-items:center;gap:8px;flex-wrap:wrap;'>"
                 f"<span style='font-size:16px;font-weight:950;color:{c['text']};'>{tk}</span>"
-                f"<span style='font-size:12px;font-weight:700;color:{c['muted']};'>"
+                f"<span style='font-size:17px;font-weight:950;color:{c['text']};'>"
                 f"{(('live ' if live_on else 'spot ') + _m2(spot)) if spot else 'no chain data'}</span>"
                 + (f"<span style='font-size:9.5px;font-weight:900;letter-spacing:.3px;color:#fff;"
                    f"background:{c['pos']};border-radius:4px;padding:1px 5px;'>⚡ LIVE RH</span>" if live_on else "")
@@ -950,9 +962,14 @@ def _render_hedge(c: dict) -> None:
             # Two-sided flight picker: LEFT = short PUT you SELL · RIGHT = PUT hedge you BUY.
             ladder = grp[0].get("hedge_ladder") or []
             cL, cR = st.columns(2)
+            # highlight ONLY the deepest-liquidity strike's OI·Vol (green) — the one to pick; rest stay plain
+            best_liq = max(range(len(grp)), key=lambda j: (grp[j]["oi"], grp[j]["vol"]))
             pi = cL.radio("SELL PUT (credit)", list(range(len(grp))), index=def_idx,
-                          format_func=lambda i, g=grp: f"🟢 \\${g[i]['strike']:,.2f} · {g[i]['delta']:.2f}Δ · "
-                                                       f"base {g[i]['base_aor']:.0f}% · +{esc(g[i]['prem'] * 100)}",
+                          format_func=lambda i, g=grp, b=best_liq: (
+                              f"🟢 \\${g[i]['strike']:,.2f} · {g[i]['delta']:.2f}Δ · "
+                              f"base {g[i]['base_aor']:.0f}% · +{esc(g[i]['prem'] * 100)} · "
+                              + (f":green[**OI {g[i]['oi']:,} · Vol {g[i]['vol']:,}**]" if i == b
+                                 else f"OI {g[i]['oi']:,} · Vol {g[i]['vol']:,}")),
                           key=f"hedge_sell_{tk}_{exp_iso}")
             r = grp[pi]
             # default the hedge to the auto-pick nearest the short (r["ph"]), else the richest rung
@@ -989,11 +1006,12 @@ def _render_hedge(c: dict) -> None:
             net_line = (
                 f"<div style='padding:11px 15px;background:{c['raised']};border:1px solid {c['border']};"
                 f"border-radius:0 0 10px 10px;display:flex;align-items:center;gap:18px;flex-wrap:wrap;'>"
-                + _stat("NET PREM", _money((prem - pc) * 100), c["pos"] if prem - pc > 0 else c["neg"])
-                + _stat("AOR→PUT", f"{aor_put:.0f}%", aor_put_col)
-                + _stat("AOR→JP", f"{aor_jp:.0f}%", aor_jp_col)
-                + _stat("NET KEPT", _money(net_kept), c["text"])
-                + f"<span style='margin-left:auto;font-size:12px;color:{gray};'>sell {r['delta']:.2f}Δ "
+                + _stat("AOR no-hedge", f"{r['base_aor']:.0f}%", c["text"])      # raw rate on the premium
+                + _stat("AOR after hedge", f"{aor_put:.0f}%", aor_put_col)       # after PUT hedge — your 36–40% rule
+                + _stat("premium", _money(prem * 100), c["pos"])                 # gross credit you collect
+                + _stat("net kept", _money(net_kept), c["text"])                 # what's left after every hedge
+                + f"<span style='margin-left:auto;font-size:13.5px;color:{gray};'>"
+                  f"<b style='color:{c['text']};'>TRADE</b> · sell {r['delta']:.2f}Δ "
                   f"{_m2(k)} put (+{_money(prem * 100)}) · {ph_txt} · {ch_txt} &nbsp;{emj}</span></div>")
             st.markdown(net_line, unsafe_allow_html=True)
 
@@ -1010,8 +1028,7 @@ def _render_hedge(c: dict) -> None:
                     ("Expiries", "pick the actual Fridays; each maps to the nearest writable chain expiry")])
         return
     rules_card(c,
-               "Builds the <b>JP Dual Hedge</b> for each candidate — a fat 30Δ short PUT wrapped in cheap "
-               "far-OTM crash insurance, all priced at the <b>mid</b>.",
+               "",   # lead blurb removed — just the numbered steps
                [("Short strike", "30Δ PUT — the income leg, fat premium"),
                 ("PUT hedge", "closest to 10Δ below the short, keeping AOR after hedge ≥ 36%"),
                 ("CALL hedge", "only when oversold at the lower BB (Full JP); otherwise PUT-only"),

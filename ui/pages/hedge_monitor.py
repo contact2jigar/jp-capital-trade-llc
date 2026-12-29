@@ -81,7 +81,7 @@ def _hedge_value(ticker: str, strike: float, kind: str, dte_target: int) -> dict
     expiry nearest `dte_target`. Returns {value, bid, dte, spot} or None."""
     # Wide price bands so a far-OTM 10Δ hedge strike is in the pulled chain.
     df = option_chain.load_chain(ticker, max_dte=dte_target + 10,
-                                 lo_band=0.6, hi_band=0.95, cboe_first=True)
+                                 lo_band=0.6, hi_band=0.95, cboe_first=False)  # RH-first everywhere
     if df.empty or "type" not in df.columns:
         return None
     spot = _num(df["spot"].iloc[0]) if "spot" in df.columns else 0.0

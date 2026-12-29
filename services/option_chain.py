@@ -150,6 +150,18 @@ def _load_chain_rh(ticker: str, max_dte: int,
             return None
         lo, hi = spot * (1 - lo_band), spot * (1 + hi_band)
 
+        # prev close + today's % move, so the RH chain carries the same header
+        # fields the CBOE path does (prev_close / chg_pct).
+        prev_close = 0.0
+        try:
+            q = rh.get_quotes(ticker) or []
+            if q and q[0]:
+                prev_close = (_safe_float(q[0].get("adjusted_previous_close"))
+                              or _safe_float(q[0].get("previous_close")))
+        except Exception:
+            prev_close = 0.0
+        chg_pct = ((spot - prev_close) / prev_close * 100) if prev_close else 0.0
+
         chain_info = rh.get_chains(ticker)
         exp_dates = (chain_info or {}).get("expiration_dates") or []
         today = _date.today()
@@ -198,7 +210,8 @@ def _load_chain_rh(ticker: str, max_dte: int,
                              or _safe_float(md.get("last_trade_price"))),
                     "bid": _safe_float(md.get("bid_price")),     # what a seller actually collects
                     "ask": _safe_float(md.get("ask_price")),
-                    "spot": spot,
+                    "delta": _safe_float(md.get("delta")),       # signed: calls +, puts − (RH greek)
+                    "spot": spot, "prev_close": prev_close, "chg_pct": chg_pct,
                 })
         return pd.DataFrame(rows) if rows else None
     except Exception:

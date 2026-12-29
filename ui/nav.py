@@ -39,6 +39,7 @@ SIDE_GROUPS: dict[str, list[tuple[str, str, str]]] = {
         ("DCA Recovery", "📉", "DCA Recovery"),             # recovery-family (web-only tab)
         ("Income Planner", "💰", "Income Planner"),
         ("Projection", "🎯", "Projection"),
+        ("Growth Planner", "🚀", "Growth Planner"),      # 2027 two-slider what-if: deploy × AOR
     ],
     "JP TRADE BUILDER": [                                   # iPhone JP Trade Builder hub: Trade Radar·Hedge Builder·Turbo·Price Wall
         ("Trade Radar", "📡", "Decision Desk"),
@@ -95,6 +96,7 @@ ROUTES: dict[str, str] = {
     "P/L":               "ui.pages.pl",
     "Performance":       "ui.pages.performance",
     "Projection":        "ui.pages.projection",
+    "Growth Planner":    "ui.pages.growth_planner",
     "Recovery Tool":     "ui.pages.recovery",
     "DCA Recovery":      "ui.pages.dca_recovery",
     "Recovery Portfolio": "ui.pages.recovery_portfolio",
