@@ -70,6 +70,9 @@ SIDE_GROUPS: dict[str, list[tuple[str, str, str]]] = {
         ("3-Tier & Deployment", "🪜", "3-Tier & Deployment"),
         ("Financials", "💵", "Financials"),
     ],
+    "TOOLS": [                                              # iPhone TOOLS group
+        ("Retirement Planner", "🏖️", "Retirement Planner"),  # "will my money last?" draw-down survival
+    ],
     # ── web-only, below the iPhone-mirrored section ──
     "ANALYTICS": [
         ("P/L", "📊", "P/L"),
@@ -97,6 +100,7 @@ ROUTES: dict[str, str] = {
     "Performance":       "ui.pages.performance",
     "Projection":        "ui.pages.projection",
     "Growth Planner":    "ui.pages.growth_planner",
+    "Retirement Planner": "ui.pages.retirement_planner",
     "Recovery Tool":     "ui.pages.recovery",
     "DCA Recovery":      "ui.pages.dca_recovery",
     "Recovery Portfolio": "ui.pages.recovery_portfolio",
